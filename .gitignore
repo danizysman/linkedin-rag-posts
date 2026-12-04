@@ -5,6 +5,7 @@
 .direnv/
 qdrant_storage/
 data/
+.DS_Store
 
 # Python caches
 __pycache__/
