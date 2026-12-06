@@ -278,14 +278,3 @@ make test
   }
 }
 ```
-
-### Automated data watcher on macOS
-
-[scripts/watch_data.py](scripts/watch_data.py) polls `data/` for new or modified `.json` files, ignores dotfiles and partial downloads (`.crdownload`, `.part`, `.tmp`, `.download`, `.swp`), and runs `uv run --no-sync python -m src.ingest` after `--debounce` seconds (default `2.0`). To enable it at login on macOS, replace `/path/to/linkedin-saved-rag` in [scripts/com.linkedin-saved-rag.watcher.plist](scripts/com.linkedin-saved-rag.watcher.plist) and load it:
-
-```bash
-cp scripts/com.linkedin-saved-rag.watcher.plist ~/Library/LaunchAgents/
-launchctl load -w ~/Library/LaunchAgents/com.linkedin-saved-rag.watcher.plist
-```
-
-Logs go to `/tmp/linkedin-saved-rag-watcher.out.log` and `/tmp/linkedin-saved-rag-watcher.err.log`.
