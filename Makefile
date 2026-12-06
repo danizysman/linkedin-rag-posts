@@ -27,19 +27,22 @@ deploy:
 		test -n "$$RUNTIME_SA" || (echo "RUNTIME_SA is required in $(CLOUD_ENV_FILE)" && exit 1) && \
 		test -n "$$CLOUD_QDRANT_URL" || (echo "CLOUD_QDRANT_URL is required in $(CLOUD_ENV_FILE)" && exit 1) && \
 		case "$$CLOUD_QDRANT_URL" in *localhost*|*127.0.0.1*) echo "CLOUD_QDRANT_URL must not be localhost" && exit 1;; esac && \
+		GCS_BUCKET="$${GCS_BUCKET:-$$PROJECT_ID-linkedin-rag}" && \
 		gcloud run deploy $(SERVICE) \
 			--source . \
 			--project="$$PROJECT_ID" \
 			--region="$(REGION)" \
 			--service-account="$$RUNTIME_SA" \
 			--min-instances=0 \
+			--max-instances=3 \
+			--concurrency=10 \
 			--memory=2Gi \
 			--cpu=1 \
 			--cpu-boost \
 			--timeout=300 \
-			--set-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=$$PROJECT_ID,GOOGLE_CLOUD_LOCATION=global,QDRANT_URL=$$CLOUD_QDRANT_URL,FASTEMBED_CACHE_PATH=/app/.cache/fastembed" \
-			--set-secrets="QDRANT_API_KEY=qdrant-api-key:latest" \
-			--no-allow-unauthenticated
+			--allow-unauthenticated \
+			--set-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=$$PROJECT_ID,GOOGLE_CLOUD_LOCATION=global,QDRANT_URL=$$CLOUD_QDRANT_URL,GCS_BUCKET=$$GCS_BUCKET,FASTEMBED_CACHE_PATH=/app/.cache/fastembed" \
+			--set-secrets="QDRANT_API_KEY=qdrant-api-key:latest,RAG_API_KEY=rag-api-key:latest"
 
 proxy:
 	@test -f $(CLOUD_ENV_FILE) || (echo "Missing $(CLOUD_ENV_FILE)." && exit 1)

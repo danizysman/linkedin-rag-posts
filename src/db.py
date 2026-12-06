@@ -262,6 +262,26 @@ def get_existing_point_metadata(
     return metadata
 
 
+def get_point_by_urn(
+    client: QdrantClient,
+    post_urn: str,
+    collection_name: str = COLLECTION_NAME,
+) -> dict[str, Any] | None:
+    """Retrieve a single stored post payload by canonical LinkedIn post URN."""
+    canonical = post_urn.strip()
+    if not canonical:
+        return None
+    points = client.retrieve(
+        collection_name=collection_name,
+        ids=[make_point_id(canonical)],
+        with_payload=True,
+        with_vectors=False,
+    )
+    if not points:
+        return None
+    return dict(points[0].payload or {})
+
+
 def classify_posts(
     client: QdrantClient,
     posts: list[RawSavedPost],

@@ -8,10 +8,14 @@ import json
 import re
 import uuid
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from src.config import Settings
 from src.db import (
@@ -24,43 +28,19 @@ from src.db import (
 )
 from src.enrich import get_genai_client
 from src.ingest import ingest_export, ingest_records
+from src.mcp_server import mcp
+from src.rag import SearchResult, synthesize_answer, to_search_result
 from src.schemas import IngestionManifest
 from src.storage import get_export_storage
 
 MAX_EXPORT_BYTES = 15 * 1024 * 1024
 EXPORT_ID_RE = re.compile(r"exp_[a-z0-9]+")
 
-RAG_MODEL = "gemini-3.8-flash"
-
-RAG_PROMPT = """You are a helpful assistant answering questions using the user's saved LinkedIn posts.
-Use ONLY the provided posts as sources. Cite every claim inline using markdown links to the post's `post_url` (e.g. [Author Name](post_url)).
-If the provided posts do not contain enough information, say so clearly.
-
-Question: {query}
-
-Sources:
-{context}
-"""
-
 
 class IngestResponse(BaseModel):
     ingested: int
     skipped: int
     failed: int
-
-
-class SearchResult(BaseModel):
-    score: float
-    post_urn: str
-    post_url: str | None = None
-    author_name: str = ""
-    post_text: str = ""
-    ai_tags: list[str] = Field(default_factory=list)
-    ai_summary: str = ""
-    has_image: bool = False
-    is_company_post: bool = False
-    posted_ts: int | None = None
-    saved_ts: int | None = None
 
 
 class SearchResponse(BaseModel):
@@ -79,61 +59,47 @@ class AskResponse(BaseModel):
     sources: list[SearchResult]
 
 
-def to_search_result(point: Any) -> SearchResult:
-    """Convert a Qdrant ScoredPoint into a SearchResult model."""
-    payload = point.payload or {}
-    return SearchResult(
-        score=float(point.score),
-        post_urn=str(payload.get("post_urn", point.id)),
-        post_url=payload.get("post_url"),
-        author_name=payload.get("author_name") or "",
-        post_text=payload.get("post_text") or "",
-        ai_tags=list(payload.get("ai_tags") or []),
-        ai_summary=payload.get("ai_summary") or "",
-        has_image=bool(payload.get("has_image", False)),
-        is_company_post=bool(payload.get("is_company_post", False)),
-        posted_ts=payload.get("posted_ts"),
-        saved_ts=payload.get("saved_ts"),
-    )
-
-
-def synthesize_answer(query: str, sources: list[SearchResult]) -> str:
-    """Synthesize a cited markdown answer from retrieved SearchResult sources."""
-    if not sources:
-        return "No matching saved posts were found to answer your question."
-
-    context_blocks = [
-        (
-            f"[{idx}] Author: {src.author_name or 'Unknown'}\n"
-            f"URL: {src.post_url or 'N/A'}\n"
-            f"Tags: {', '.join(src.ai_tags)}\n"
-            f"Summary: {src.ai_summary}\n"
-            f"Text: {src.post_text}"
-        )
-        for idx, src in enumerate(sources, start=1)
-    ]
-    prompt = RAG_PROMPT.format(query=query, context="\n\n---\n\n".join(context_blocks))
-    response = get_genai_client().models.generate_content(
-        model=RAG_MODEL,
-        contents=prompt,
-    )
-    return (response.text or "").strip()
-
-
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(fastapi_app: FastAPI):
     client = get_qdrant_client()
     ensure_collection(client)
     get_dense_model()
     get_sparse_model()
-    yield
+    fastapi_app.state.mcp_http_app = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+        ),
+    )
+    async with mcp.session_manager.run():
+        yield
 
 
-app = FastAPI(
-    title="LinkedIn Saved Posts RAG",
-    version="0.1.0",
-    lifespan=lifespan,
-)
+def _is_valid_bearer_header(authorization: str | None) -> bool:
+    """Validate Authorization: Bearer <RAG_API_KEY> in constant time, failing closed."""
+    expected = (Settings().rag_api_key or "").strip()
+    if not expected or not authorization:
+        return False
+
+    scheme, _, token = authorization.strip().partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        return False
+
+    return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _extract_bearer_header_from_scope(scope: Scope) -> str | None:
+    """Extract a single UTF-8 Authorization header from an ASGI scope, or None."""
+    auth_values = [
+        value for name, value in scope.get("headers", ()) if name.lower() == b"authorization"
+    ]
+    if len(auth_values) != 1:
+        return None
+    try:
+        return auth_values[0].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _unauthorized() -> HTTPException:
@@ -147,18 +113,59 @@ def _unauthorized() -> HTTPException:
 def require_bearer_auth(
     authorization: Annotated[str | None, Header()] = None,
 ) -> None:
-    """Validate Authorization: Bearer <RAG_API_KEY> in constant time, failing closed."""
-    expected = (Settings().rag_api_key or "").strip()
-    if not expected or not authorization:
+    """FastAPI dependency enforcing constant-time Authorization: Bearer <RAG_API_KEY>."""
+    if not _is_valid_bearer_header(authorization):
         raise _unauthorized()
 
-    scheme, _, token = authorization.strip().partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        raise _unauthorized()
 
-    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-        raise _unauthorized()
+class _AuthenticatedMCPApp:
+    """ASGI dispatcher guarding the Streamable HTTP MCP sub-app with Bearer auth."""
+
+    def __init__(self, fastapi_app: FastAPI) -> None:
+        self._app = fastapi_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            mcp_app = getattr(self._app.state, "mcp_http_app", None)
+            if mcp_app is not None:
+                await mcp_app(scope, receive, send)
+            return
+
+        auth_header = _extract_bearer_header_from_scope(scope)
+        if not _is_valid_bearer_header(auth_header):
+            response = JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        mcp_app = getattr(self._app.state, "mcp_http_app", None)
+        if mcp_app is None:
+            response = JSONResponse(
+                status_code=503,
+                content={"detail": "MCP server is not initialized"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await mcp_app(scope, receive, send)
+
+
+app = FastAPI(
+    title="LinkedIn Saved Posts RAG",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+app.router.routes.append(
+    Route(
+        "/mcp",
+        endpoint=_AuthenticatedMCPApp(app),
+        methods=["GET", "POST", "DELETE"],
+        include_in_schema=False,
+    )
+)
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
@@ -317,5 +324,9 @@ def ask_endpoint(body: AskRequest) -> AskResponse:
         ai_tags=body.ai_tags,
     )
     sources = [to_search_result(pt) for pt in points]
-    answer = synthesize_answer(query=body.query, sources=sources)
+    answer = synthesize_answer(
+        query=body.query,
+        sources=sources,
+        client=get_genai_client(),
+    )
     return AskResponse(answer=answer, sources=sources)

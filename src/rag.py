@@ -1,0 +1,85 @@
+"""Shared RAG search result schema and cited answer synthesis."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from google import genai
+from pydantic import BaseModel, Field
+
+from src.enrich import get_genai_client
+
+RAG_MODEL = "gemini-3.8-flash"
+MAX_CONTEXT_CHARS = 4000
+
+RAG_PROMPT = """You are a helpful assistant answering questions using the user's saved LinkedIn posts.
+Use ONLY the provided posts as sources. Cite every claim inline using markdown links to the post's `post_url` (e.g. [Author Name](post_url)).
+If the provided posts do not contain enough information, say so clearly.
+
+Question: {query}
+
+Sources:
+{context}
+"""
+
+
+class SearchResult(BaseModel):
+    """Normalized search result returned by HTTP and MCP endpoints."""
+
+    score: float
+    post_urn: str
+    post_url: str | None = None
+    author_name: str = ""
+    post_text: str = ""
+    ai_tags: list[str] = Field(default_factory=list)
+    ai_summary: str = ""
+    has_image: bool = False
+    is_company_post: bool = False
+    posted_ts: int | None = None
+    saved_ts: int | None = None
+
+
+def to_search_result(point: Any) -> SearchResult:
+    """Convert a Qdrant ScoredPoint into a SearchResult model."""
+    payload = point.payload or {}
+    return SearchResult(
+        score=float(point.score),
+        post_urn=str(payload.get("post_urn", point.id)),
+        post_url=payload.get("post_url"),
+        author_name=payload.get("author_name") or "",
+        post_text=payload.get("post_text") or "",
+        ai_tags=list(payload.get("ai_tags") or []),
+        ai_summary=payload.get("ai_summary") or "",
+        has_image=bool(payload.get("has_image", False)),
+        is_company_post=bool(payload.get("is_company_post", False)),
+        posted_ts=payload.get("posted_ts"),
+        saved_ts=payload.get("saved_ts"),
+    )
+
+
+def synthesize_answer(
+    query: str,
+    sources: list[SearchResult],
+    client: genai.Client | None = None,
+) -> str:
+    """Synthesize a cited markdown answer from retrieved SearchResult sources."""
+    if not sources:
+        return "No matching saved posts were found to answer your question."
+
+    context_blocks = [
+        (
+            f"[{idx}] Author: {src.author_name or 'Unknown'}\n"
+            f"URL: {src.post_url or 'N/A'}\n"
+            f"Tags: {', '.join(src.ai_tags)}\n"
+            f"Summary: {src.ai_summary}\n"
+            f"Text: {src.post_text[:MAX_CONTEXT_CHARS]}"
+        )
+        for idx, src in enumerate(sources, start=1)
+    ]
+    prompt = RAG_PROMPT.format(query=query, context="\n\n---\n\n".join(context_blocks))
+    genai_client = client or get_genai_client()
+    response = genai_client.models.generate_content(
+        model=RAG_MODEL,
+        contents=prompt,
+    )
+    return (response.text or "").strip()

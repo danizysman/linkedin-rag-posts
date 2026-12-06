@@ -19,13 +19,17 @@ WORKDIR /app
 
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/.cache/fastembed /app/.cache/fastembed
-COPY src ./src
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     FASTEMBED_CACHE_PATH=/app/.cache/fastembed \
+    HF_HUB_OFFLINE=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
     PORT=8080
+
+RUN /app/.venv/bin/python -c 'from fastembed import SparseTextEmbedding, TextEmbedding; TextEmbedding(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"); SparseTextEmbedding(model_name="Qdrant/bm25")'
+
+COPY src ./src
 
 EXPOSE 8080
 
