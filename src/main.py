@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
+import re
+import uuid
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from src.config import Settings
 from src.db import (
     DateField,
     ensure_collection,
@@ -18,7 +23,12 @@ from src.db import (
     hybrid_search,
 )
 from src.enrich import get_genai_client
-from src.ingest import ingest_records
+from src.ingest import ingest_export, ingest_records
+from src.schemas import IngestionManifest
+from src.storage import get_export_storage
+
+MAX_EXPORT_BYTES = 15 * 1024 * 1024
+EXPORT_ID_RE = re.compile(r"exp_[a-z0-9]+")
 
 RAG_MODEL = "gemini-3.8-flash"
 
@@ -126,13 +136,127 @@ app = FastAPI(
 )
 
 
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail="Unauthorized",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def require_bearer_auth(
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """Validate Authorization: Bearer <RAG_API_KEY> in constant time, failing closed."""
+    expected = (Settings().rag_api_key or "").strip()
+    if not expected or not authorization:
+        raise _unauthorized()
+
+    scheme, _, token = authorization.strip().partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        raise _unauthorized()
+
+    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+        raise _unauthorized()
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request stream, failing with 413 as soon as payload exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload exceeds maximum allowed size of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Healthcheck endpoint for local and Cloud Run probes."""
     return {"status": "ok"}
 
 
-@app.post("/ingest", response_model=IngestResponse)
+@app.get("/v1/auth/check", dependencies=[Depends(require_bearer_auth)])
+def auth_check() -> dict[str, str]:
+    """Authenticated probe used by clients to verify RAG_API_KEY connectivity."""
+    return {"status": "ok"}
+
+
+@app.post(
+    "/v1/exports",
+    response_model=IngestionManifest,
+    dependencies=[Depends(require_bearer_auth)],
+)
+async def create_export_endpoint(request: Request) -> IngestionManifest:
+    """Archive raw LinkedIn export JSON, run delta ETL, and return IngestionManifest."""
+    media_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(status_code=415, detail="Content-Type must be application/json.")
+
+    content_length_hdr = request.headers.get("content-length")
+    if content_length_hdr is not None:
+        try:
+            if int(content_length_hdr) > MAX_EXPORT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Payload exceeds maximum allowed size of {MAX_EXPORT_BYTES} bytes.",
+                )
+        except ValueError:
+            pass
+
+    raw_bytes = await _read_bounded_body(request, MAX_EXPORT_BYTES)
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=400, detail="Expected a JSON array of posts.")
+
+    export_id = f"exp_{uuid.uuid4().hex}"
+    cfg = Settings()
+    storage = get_export_storage()
+    source_blob = await asyncio.to_thread(storage.write_raw_export, export_id, raw_bytes)
+    qdrant = get_qdrant_client()
+    return await ingest_export(
+        raw_rows=data,
+        export_id=export_id,
+        source_blob=source_blob,
+        storage=storage,
+        qdrant_client=qdrant,
+        settings=cfg,
+    )
+
+
+@app.get(
+    "/v1/exports/{export_id}",
+    response_model=IngestionManifest,
+    dependencies=[Depends(require_bearer_auth)],
+)
+async def get_export_manifest_endpoint(export_id: str) -> IngestionManifest:
+    """Retrieve a persisted IngestionManifest by export_id."""
+    if not EXPORT_ID_RE.fullmatch(export_id):
+        raise HTTPException(status_code=400, detail="Invalid export_id format.")
+
+    storage = get_export_storage()
+    manifest = await asyncio.to_thread(storage.read_manifest, export_id)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"Export {export_id} not found.")
+    return manifest
+
+
+@app.post(
+    "/ingest",
+    response_model=IngestResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
 async def ingest_endpoint(file: Annotated[UploadFile, File(...)]) -> IngestResponse:
     """Ingest an uploaded LinkedIn Saved Post Hero JSON export."""
     raw = await file.read()
@@ -148,7 +272,11 @@ async def ingest_endpoint(file: Annotated[UploadFile, File(...)]) -> IngestRespo
     return IngestResponse(**result)
 
 
-@app.get("/search", response_model=SearchResponse)
+@app.get(
+    "/search",
+    response_model=SearchResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
 def search_endpoint(
     q: Annotated[str, Query(min_length=1)],
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -173,7 +301,11 @@ def search_endpoint(
     return SearchResponse(results=[to_search_result(pt) for pt in points])
 
 
-@app.post("/ask", response_model=AskResponse)
+@app.post(
+    "/ask",
+    response_model=AskResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
 def ask_endpoint(body: AskRequest) -> AskResponse:
     """Retrieve top-k hybrid results and synthesize a cited answer with gemini-3.8-flash."""
     client = get_qdrant_client()

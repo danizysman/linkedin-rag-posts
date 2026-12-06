@@ -63,7 +63,8 @@ def test_build_filter_rejects_invalid_date_field() -> None:
         build_filter(after_ts=1700000000, date_field="unknown_field")  # type: ignore[arg-type]
 
 
-def test_search_endpoint_forwards_date_filters() -> None:
+def test_search_endpoint_forwards_date_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAG_API_KEY", "test-rag-secret")
     with (
         patch("src.main.get_qdrant_client"),
         patch("src.main.ensure_collection"),
@@ -80,6 +81,7 @@ def test_search_endpoint_forwards_date_filters() -> None:
                 "before_ts": 1750000000,
                 "date_field": "saved_ts",
             },
+            headers={"Authorization": "Bearer test-rag-secret"},
         )
     assert resp.status_code == 200
     mock_search.assert_called_once()

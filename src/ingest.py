@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from google import genai
+from google.auth.exceptions import GoogleAuthError
 from google.genai.errors import APIError
 from pydantic import ValidationError
 from qdrant_client import QdrantClient, models
 
+from src.config import Settings
 from src.db import (
     COLLECTION_NAME,
+    ClassifiedPost,
+    classify_posts,
+    deduplicate_and_validate_posts,
     embed_texts,
     ensure_collection,
     get_existing_ids,
@@ -24,11 +31,14 @@ from src.db import (
     make_point_id,
 )
 from src.enrich import PostEnrichment, enrich_post, get_genai_client
+from src.schemas.exports import IngestionManifest
+from src.storage import ExportStorage
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 50
 MAX_ENRICH_WORKERS = 6
+DEFAULT_ENRICH_CONCURRENCY = 5
 
 
 _EXPLICIT_DATE_FORMATS = (
@@ -111,14 +121,23 @@ def _build_payload(
     record: dict[str, Any],
     ai_tags: list[str],
     ai_summary: str,
+    *,
+    content_sha256: str | None = None,
+    ingested_at: int | None = None,
+    updated_at: int | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Qdrant payload fields from a LinkedIn post record."""
     posted_ts = _first_parsed_timestamp(record, ("posted_ts", "posted_date", "posted_time", "date"))
     saved_ts = _first_parsed_timestamp(record, ("saved_ts", "saved_at", "scraped_at", "timestamp"))
-    return {
+    author_profile_url = record.get("author_profile_url")
+    if author_profile_url is None:
+        author_profile_url = record.get("author_url")
+
+    payload: dict[str, Any] = {
         "post_urn": record.get("post_urn"),
         "post_url": record.get("post_url"),
         "author_name": record.get("author_name") or "",
+        "author_profile_url": author_profile_url,
         "author_headline": record.get("author_headline"),
         "post_text": record.get("post_text") or "",
         "ai_tags": ai_tags,
@@ -133,6 +152,18 @@ def _build_payload(
         "saved_ts": saved_ts,
         "connection_degree": record.get("connection_degree"),
     }
+
+    resolved_sha = content_sha256 if content_sha256 is not None else record.get("content_sha256")
+    resolved_ingested_at = ingested_at if ingested_at is not None else record.get("ingested_at")
+    resolved_updated_at = updated_at if updated_at is not None else record.get("updated_at")
+    if resolved_sha is not None:
+        payload["content_sha256"] = resolved_sha
+    if resolved_ingested_at is not None:
+        payload["ingested_at"] = resolved_ingested_at
+    if resolved_updated_at is not None:
+        payload["updated_at"] = resolved_updated_at
+
+    return payload
 
 
 def _enrich_one(
@@ -246,6 +277,197 @@ def ingest_records(
             )
 
     return {"ingested": ingested, "skipped": skipped, "failed": failed}
+
+
+async def _enrich_delta(
+    item: ClassifiedPost,
+    llm: genai.Client | None,
+    semaphore: asyncio.Semaphore,
+) -> PostEnrichment:
+    """Enrich a single new/updated post under semaphore limit with raw text fallback."""
+    async with semaphore:
+        try:
+            return await asyncio.to_thread(
+                enrich_post,
+                post_text=item.post.post_text,
+                post_image_alt=item.post.post_image_alt,
+                client=llm,
+            )
+        except (APIError, ValidationError, ValueError, RuntimeError, GoogleAuthError) as exc:
+            logger.warning(
+                "Enrichment failed for %s (%s); falling back to raw text embedding.",
+                item.post.post_urn,
+                exc,
+            )
+            return PostEnrichment(ai_tags=[], ai_summary="")
+
+
+async def _embed_and_upsert_deltas(
+    deltas: list[ClassifiedPost],
+    enrichments: list[PostEnrichment],
+    qdrant: QdrantClient,
+    collection_name: str,
+    batch_size: int,
+) -> None:
+    """Embed enriched delta posts and upsert them to Qdrant in bounded batches."""
+    for start in range(0, len(deltas), batch_size):
+        batch_items = deltas[start : start + batch_size]
+        batch_enrichments = enrichments[start : start + batch_size]
+        batch_records: list[dict[str, Any]] = []
+        batch_texts: list[str] = []
+
+        for item, enrichment in zip(batch_items, batch_enrichments, strict=True):
+            record = item.post.model_dump()
+            batch_records.append(record)
+            batch_texts.append(
+                _build_embedding_text(
+                    record,
+                    ai_tags=enrichment.ai_tags,
+                    ai_summary=enrichment.ai_summary,
+                )
+            )
+
+        dense_vecs, sparse_vecs = await asyncio.to_thread(embed_texts, batch_texts)
+        points = [
+            models.PointStruct(
+                id=item.point_id,
+                vector={"dense": dense_vec, "sparse": sparse_vec},
+                payload=_build_payload(
+                    record,
+                    ai_tags=enrichment.ai_tags,
+                    ai_summary=enrichment.ai_summary,
+                    content_sha256=item.content_sha256,
+                    ingested_at=item.ingested_at,
+                    updated_at=item.updated_at,
+                ),
+            )
+            for item, enrichment, record, dense_vec, sparse_vec in zip(
+                batch_items,
+                batch_enrichments,
+                batch_records,
+                dense_vecs,
+                sparse_vecs,
+                strict=True,
+            )
+        ]
+        await asyncio.to_thread(
+            qdrant.upsert,
+            collection_name=collection_name,
+            points=points,
+        )
+
+
+def _compute_manifest_status(
+    total_rows: int,
+    failed_count: int,
+) -> Literal["completed", "completed_with_errors", "failed"]:
+    """Compute manifest status from row totals and quarantine failures."""
+    if total_rows == 0 or failed_count == total_rows:
+        return "failed"
+    if failed_count > 0:
+        return "completed_with_errors"
+    return "completed"
+
+
+async def ingest_export(
+    raw_rows: list[Any],
+    export_id: str,
+    source_blob: str,
+    storage: ExportStorage | None = None,
+    qdrant_client: QdrantClient | None = None,
+    genai_client: genai.Client | None = None,
+    settings: Settings | None = None,
+    collection_name: str | None = None,
+    max_enrich_concurrency: int = DEFAULT_ENRICH_CONCURRENCY,
+    batch_size: int = BATCH_SIZE,
+    now_ts: int | None = None,
+) -> IngestionManifest:
+    """Run 3-way idempotent export ETL with delta-only enrichment, quarantine, and manifest."""
+    if max_enrich_concurrency < 1:
+        raise ValueError("max_enrich_concurrency must be >= 1")
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+
+    started_at = datetime.now(UTC)
+    start_monotonic = time.monotonic()
+    cfg = settings or Settings()
+    target_collection = collection_name or cfg.qdrant_collection
+
+    dedup = deduplicate_and_validate_posts(raw_rows)
+    qdrant = qdrant_client or get_qdrant_client(cfg)
+    await asyncio.to_thread(ensure_collection, qdrant, collection_name=target_collection)
+    classified = await asyncio.to_thread(
+        classify_posts,
+        qdrant,
+        dedup.posts,
+        collection_name=target_collection,
+        now_ts=now_ts,
+    )
+
+    deltas = [item for item in classified if item.classification in ("new", "updated")]
+    new_urns = [item.post.post_urn for item in deltas if item.classification == "new"]
+    updated_urns = [item.post.post_urn for item in deltas if item.classification == "updated"]
+    skipped_urns = [item.post.post_urn for item in classified if item.classification == "skipped"]
+
+    if deltas:
+        llm = genai_client
+        if llm is None:
+            try:
+                llm = get_genai_client(settings) if settings is not None else get_genai_client()
+            except ValueError as exc:
+                logger.warning(
+                    "GenAI client unavailable during export %s (%s); continuing with fallback.",
+                    export_id,
+                    exc,
+                )
+                llm = None
+
+        semaphore = asyncio.Semaphore(max_enrich_concurrency)
+        enrichments = await asyncio.gather(
+            *(_enrich_delta(item, llm, semaphore) for item in deltas)
+        )
+        await _embed_and_upsert_deltas(
+            deltas=deltas,
+            enrichments=enrichments,
+            qdrant=qdrant,
+            collection_name=target_collection,
+            batch_size=batch_size,
+        )
+
+    failed_gcs_uri: str | None = None
+    if dedup.failed_rows and storage is not None:
+        failed_gcs_uri = await asyncio.to_thread(
+            storage.write_failed_rows,
+            export_id,
+            dedup.failed_rows,
+        )
+
+    completed_at = datetime.now(UTC)
+    duration_ms = max(0, int((time.monotonic() - start_monotonic) * 1000))
+    total_rows = len(raw_rows)
+    failed_count = len(dedup.failed_rows)
+    manifest = IngestionManifest(
+        export_id=export_id,
+        source_blob=source_blob,
+        failed_gcs_uri=failed_gcs_uri,
+        status=_compute_manifest_status(total_rows, failed_count),
+        started_at=started_at,
+        completed_at=completed_at,
+        duration_ms=duration_ms,
+        total_rows=total_rows,
+        intra_file_duplicates=dedup.intra_file_duplicates,
+        new_count=len(new_urns),
+        updated_count=len(updated_urns),
+        skipped_count=len(skipped_urns),
+        failed_count=failed_count,
+        new_urns=new_urns,
+        updated_urns=updated_urns,
+        skipped_urns=skipped_urns,
+        failed_rows=[row.to_summary() for row in dedup.failed_rows],
+    )
+    if storage is not None:
+        await asyncio.to_thread(storage.write_manifest, manifest)
+    return manifest
 
 
 def load_records_from_path(path: Path) -> list[dict[str, Any]]:

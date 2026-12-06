@@ -13,6 +13,8 @@ from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field
 
+from src.config import Settings
+
 logger = logging.getLogger(__name__)
 
 ENRICH_MODEL = "gemini-3.5-flash-lite"
@@ -44,10 +46,21 @@ class PostEnrichment(BaseModel):
     )
 
 
-@lru_cache(maxsize=1)
-def get_genai_client() -> genai.Client:
-    """Return a cached Google GenAI client using GEMINI_API_KEY."""
+@lru_cache(maxsize=8)
+def _cached_genai_client(gemini_api_key: str, gcp_project_id: str) -> genai.Client:
+    if gemini_api_key:
+        return genai.Client(api_key=gemini_api_key, vertexai=False)
+    if gcp_project_id:
+        return genai.Client(vertexai=True, project=gcp_project_id, location="global")
     return genai.Client()
+
+
+def get_genai_client(settings: Settings | None = None) -> genai.Client:
+    """Return a cached GenAI client using GEMINI_API_KEY override or Vertex AI ADC."""
+    cfg = settings or Settings()
+    gemini_api_key = (cfg.gemini_api_key or "").strip()
+    gcp_project_id = (cfg.gcp_project_id or "").strip()
+    return _cached_genai_client(gemini_api_key, gcp_project_id)
 
 
 def normalize_tags(tags: list[str]) -> list[str]:
