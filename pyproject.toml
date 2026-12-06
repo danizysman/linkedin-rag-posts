@@ -12,6 +12,7 @@ dependencies = [
     "google-genai>=3.1.0",
     "mcp[cli]>=2.3.0",
     "pydantic>=2.14.3",
+    "pydantic-settings>=2.16.3",
     "python-multipart>=0.0.33",
     "qdrant-client[fastembed]>=1.20.0",
     "uvicorn>=0.54.0",

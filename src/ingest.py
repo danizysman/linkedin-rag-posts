@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +21,7 @@ from src.db import (
     ensure_collection,
     get_existing_ids,
     get_qdrant_client,
+    make_point_id,
 )
 from src.enrich import PostEnrichment, enrich_post, get_genai_client
 
@@ -29,11 +29,6 @@ logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 50
 MAX_ENRICH_WORKERS = 6
-
-
-def make_point_id(post_urn: str) -> str:
-    """Generate a deterministic UUIDv5 point ID from a LinkedIn post URN."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, post_urn))
 
 
 _EXPLICIT_DATE_FORMATS = (
