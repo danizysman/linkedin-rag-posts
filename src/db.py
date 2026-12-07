@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
@@ -16,23 +19,67 @@ from qdrant_client import QdrantClient, models
 from src.config import Settings
 from src.schemas.exports import FailedRowRecord, RawSavedPost
 
+logger = logging.getLogger(__name__)
+
 COLLECTION_NAME = Settings().qdrant_collection
 DENSE_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DENSE_VECTOR_SIZE = 384
 SPARSE_MODEL_NAME = "Qdrant/bm25"
 
-DateField = Literal["posted_ts", "saved_ts"]
+DateField = Literal["posted_ts", "saved_ts", "ingested_at"]
+SortField = Literal["relevance", "posted_ts", "saved_ts", "ingested_at"]
 PostClassification = Literal["new", "updated", "skipped"]
-VALID_DATE_FIELDS = {"posted_ts", "saved_ts"}
+VALID_DATE_FIELDS = {"posted_ts", "saved_ts", "ingested_at"}
+VALID_SORT_FIELDS = {"relevance", "posted_ts", "saved_ts", "ingested_at"}
 
-PAYLOAD_INDEXES: list[tuple[str, models.PayloadSchemaType]] = [
+PAYLOAD_INDEXES: list[tuple[str, models.PayloadSchemaType | models.TextIndexParams]] = [
     ("author_name", models.PayloadSchemaType.KEYWORD),
+    (
+        "author_name_norm",
+        models.TextIndexParams(
+            type=models.TextIndexType.TEXT,
+            tokenizer=models.TokenizerType.WORD,
+            lowercase=True,
+        ),
+    ),
     ("ai_tags", models.PayloadSchemaType.KEYWORD),
     ("has_image", models.PayloadSchemaType.BOOL),
     ("is_company_post", models.PayloadSchemaType.BOOL),
     ("posted_ts", models.PayloadSchemaType.INTEGER),
     ("saved_ts", models.PayloadSchemaType.INTEGER),
+    ("ingested_at", models.PayloadSchemaType.INTEGER),
 ]
+
+# LinkedIn activity/share/ugcPost IDs are Snowflake-style: the top 41 bits are epoch ms.
+_SNOWFLAKE_URN_RE = re.compile(r"^urn:li:(?:activity|share|ugcPost):(\d+)$")
+_MIN_PLAUSIBLE_TS = 1_420_070_400  # 2015-01-01T00:00:00Z
+_MAX_PLAUSIBLE_TS = 2_208_988_800  # 2040-01-01T00:00:00Z
+_NON_ALNUM_RE = re.compile(r"[^0-9a-z]+")
+
+
+def normalize_author_name(value: str | None) -> str:
+    """Fold accents, lowercase, and collapse emojis/punctuation so names match loosely.
+
+    "Patti Ordóñez" -> "patti ordonez"; "Carmen Gerea 🇨🇱 🇷🇴 🇨🇦" -> "carmen gerea".
+    """
+    if not value:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", value)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _NON_ALNUM_RE.sub(" ", stripped.lower()).strip()
+
+
+def extract_urn_timestamp(post_urn: str | None) -> int | None:
+    """Decode Unix epoch seconds from a Snowflake LinkedIn activity/share/ugcPost URN."""
+    if not isinstance(post_urn, str):
+        return None
+    match = _SNOWFLAKE_URN_RE.match(post_urn.strip())
+    if match is None:
+        return None
+    ts = (int(match.group(1)) >> 22) // 1000
+    if not _MIN_PLAUSIBLE_TS <= ts <= _MAX_PLAUSIBLE_TS:
+        return None
+    return ts
 
 
 @dataclass(frozen=True)
@@ -363,13 +410,22 @@ def build_filter(
         raise ValueError(f"Unsupported date_field: {date_field}")
 
     conditions: list[models.Condition] = []
-    if author_name:
-        conditions.append(
+    if author_name and author_name.strip():
+        author_conditions: list[models.Condition] = [
             models.FieldCondition(
                 key="author_name",
-                match=models.MatchValue(value=author_name),
+                match=models.MatchValue(value=author_name.strip()),
             )
-        )
+        ]
+        normalized_author = normalize_author_name(author_name)
+        if normalized_author:
+            author_conditions.append(
+                models.FieldCondition(
+                    key="author_name_norm",
+                    match=models.MatchText(text=normalized_author),
+                )
+            )
+        conditions.append(models.Filter(should=author_conditions))
     if ai_tags:
         normalized = [tag.strip().lower() for tag in ai_tags if tag.strip()]
         if normalized:
@@ -438,3 +494,150 @@ def hybrid_search(
         with_payload=True,
     )
     return response.points
+
+
+def _sort_key_desc(field: str):
+    """Build a sort key ordering points by a payload timestamp descending, nulls last."""
+
+    def _key(point: Any) -> tuple[int, int]:
+        value = _parse_optional_int((point.payload or {}).get(field))
+        return (0, -value) if value is not None else (1, 0)
+
+    return _key
+
+
+def _scroll_all(
+    client: QdrantClient,
+    collection_name: str,
+    scroll_filter: models.Filter | None,
+    page_size: int = 256,
+) -> list[models.Record]:
+    """Scroll every point matching a filter with payloads (used as an order_by fallback)."""
+    records: list[models.Record] = []
+    offset: Any = None
+    while True:
+        page, offset = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=scroll_filter,
+            limit=page_size,
+            offset=offset,
+            with_payload=True,
+            with_vectors=False,
+        )
+        records.extend(page)
+        if offset is None:
+            return records
+
+
+def browse_posts(
+    client: QdrantClient,
+    limit: int = 10,
+    sort_by: DateField = "posted_ts",
+    author_name: str | None = None,
+    ai_tags: list[str] | None = None,
+    after_ts: int | None = None,
+    before_ts: int | None = None,
+    date_field: DateField = "posted_ts",
+    collection_name: str = COLLECTION_NAME,
+) -> list[models.Record]:
+    """List filtered posts newest-first by a timestamp field without a text query.
+
+    Qdrant's order_by skips points whose sort field is null, so those are appended after
+    the ordered points when fewer than ``limit`` dated points match.
+    """
+    if sort_by not in VALID_DATE_FIELDS:
+        raise ValueError(f"Unsupported sort_by for browsing: {sort_by}")
+
+    base_filter = build_filter(
+        author_name=author_name,
+        ai_tags=ai_tags,
+        after_ts=after_ts,
+        before_ts=before_ts,
+        date_field=date_field,
+    )
+    try:
+        ordered, _ = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=base_filter,
+            order_by=models.OrderBy(key=sort_by, direction=models.Direction.DESC),
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - e.g. missing range index on older collections
+        logger.warning("order_by scroll on %s failed (%s); sorting in Python.", sort_by, exc)
+        records = _scroll_all(client, collection_name, base_filter)
+        return sorted(records, key=_sort_key_desc(sort_by))[:limit]
+
+    results = list(ordered)
+    remaining = limit - len(results)
+    if remaining > 0:
+        null_condition = models.IsEmptyCondition(is_empty=models.PayloadField(key=sort_by))
+        must = list(base_filter.must or []) if base_filter is not None else []
+        undated, _ = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=models.Filter(must=[*must, null_condition]),
+            limit=remaining,
+            with_payload=True,
+            with_vectors=False,
+        )
+        results.extend(undated)
+    return results
+
+
+def search_posts(
+    client: QdrantClient,
+    query: str | None = None,
+    limit: int = 10,
+    author_name: str | None = None,
+    ai_tags: list[str] | None = None,
+    after_ts: int | None = None,
+    before_ts: int | None = None,
+    date_field: DateField = "posted_ts",
+    sort_by: SortField = "relevance",
+    collection_name: str = COLLECTION_NAME,
+) -> list[models.ScoredPoint | models.Record]:
+    """Search or browse saved posts.
+
+    - ``query`` + ``sort_by="relevance"``: hybrid dense + BM25 RRF ranking.
+    - ``query`` + timestamp ``sort_by``: hybrid candidate pool re-sorted newest-first.
+    - no ``query``: filtered browse ordered by ``sort_by`` (``posted_ts`` if "relevance").
+    """
+    if sort_by not in VALID_SORT_FIELDS:
+        raise ValueError(f"Unsupported sort_by: {sort_by}")
+
+    filters: dict[str, Any] = {
+        "author_name": author_name,
+        "ai_tags": ai_tags,
+        "after_ts": after_ts,
+        "before_ts": before_ts,
+        "date_field": date_field,
+    }
+    text = (query or "").strip()
+    if not text:
+        browse_field: DateField = "posted_ts" if sort_by == "relevance" else sort_by
+        return browse_posts(
+            client,
+            limit=limit,
+            sort_by=browse_field,
+            collection_name=collection_name,
+            **filters,
+        )
+
+    if sort_by == "relevance":
+        return hybrid_search(
+            client=client,
+            query=text,
+            limit=limit,
+            collection_name=collection_name,
+            **filters,
+        )
+
+    candidates = hybrid_search(
+        client=client,
+        query=text,
+        limit=max(limit * 5, 50),
+        collection_name=collection_name,
+        **filters,
+    )
+    return sorted(candidates, key=_sort_key_desc(sort_by))[:limit]

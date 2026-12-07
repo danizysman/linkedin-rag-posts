@@ -7,7 +7,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from src.db import DateField, get_point_by_urn, get_qdrant_client, hybrid_search
+from src.db import DateField, SortField, get_point_by_urn, get_qdrant_client, search_posts
 from src.rag import synthesize_answer, to_search_result
 
 mcp = MCPServer("linkedin-saved-rag")
@@ -23,9 +23,16 @@ def _parse_after_date(after_date: str) -> int:
     return int(dt.timestamp())
 
 
+def _resolve_after_ts(after_ts: int | None, after_date: str | None) -> int | None:
+    """Prefer explicit after_ts, else parse a non-blank after_date."""
+    if after_ts is None and after_date is not None and after_date.strip():
+        return _parse_after_date(after_date)
+    return after_ts
+
+
 @mcp.tool()
 def search_saved_posts(
-    q: str,
+    q: str | None = None,
     limit: int = 10,
     author_name: str | None = None,
     ai_tags: list[str] | None = None,
@@ -33,22 +40,27 @@ def search_saved_posts(
     before_ts: int | None = None,
     after_date: str | None = None,
     date_field: DateField = "posted_ts",
+    sort_by: SortField = "relevance",
 ) -> list[dict[str, Any]]:
-    """Search saved LinkedIn posts using hybrid dense + BM25 RRF retrieval."""
-    effective_after_ts = after_ts
-    if effective_after_ts is None and after_date is not None and after_date.strip():
-        effective_after_ts = _parse_after_date(after_date)
+    """Search or browse saved LinkedIn posts.
 
+    `q` is optional: omit it to list posts matching the filters newest-first (e.g. the
+    latest post by an author: author_name="...", limit=1). `author_name` matching ignores
+    case, accents, emojis, and extra name parts. `sort_by` is "relevance" (hybrid dense +
+    BM25 RRF) or a timestamp field ("posted_ts", "saved_ts", "ingested_at") to order
+    results newest-first.
+    """
     client = get_qdrant_client()
-    points = hybrid_search(
+    points = search_posts(
         client=client,
         query=q,
         limit=limit,
         author_name=author_name,
         ai_tags=ai_tags,
-        after_ts=effective_after_ts,
+        after_ts=_resolve_after_ts(after_ts, after_date),
         before_ts=before_ts,
         date_field=date_field,
+        sort_by=sort_by,
     )
     return [to_search_result(pt).model_dump() for pt in points]
 
@@ -70,15 +82,27 @@ def ask_saved_posts(
     top_k: int = 5,
     author_name: str | None = None,
     ai_tags: list[str] | None = None,
+    after_ts: int | None = None,
+    before_ts: int | None = None,
+    after_date: str | None = None,
+    date_field: DateField = "posted_ts",
+    sort_by: SortField = "relevance",
 ) -> dict[str, Any]:
-    """Retrieve top-k saved LinkedIn posts and synthesize a cited answer."""
+    """Retrieve top-k saved LinkedIn posts and synthesize a cited answer.
+
+    Supports the same author, tag, date-range, and sort options as search_saved_posts.
+    """
     client = get_qdrant_client()
-    points = hybrid_search(
+    points = search_posts(
         client=client,
         query=query,
         limit=top_k,
         author_name=author_name,
         ai_tags=ai_tags,
+        after_ts=_resolve_after_ts(after_ts, after_date),
+        before_ts=before_ts,
+        date_field=date_field,
+        sort_by=sort_by,
     )
     sources = [to_search_result(pt) for pt in points]
     answer = synthesize_answer(query=query, sources=sources)

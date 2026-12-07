@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from google import genai
@@ -37,13 +38,15 @@ class SearchResult(BaseModel):
     is_company_post: bool = False
     posted_ts: int | None = None
     saved_ts: int | None = None
+    ingested_at: int | None = None
 
 
 def to_search_result(point: Any) -> SearchResult:
-    """Convert a Qdrant ScoredPoint into a SearchResult model."""
+    """Convert a Qdrant ScoredPoint (or score-less scroll Record) into a SearchResult."""
     payload = point.payload or {}
+    score = getattr(point, "score", None)
     return SearchResult(
-        score=float(point.score),
+        score=float(score) if score is not None else 0.0,
         post_urn=str(payload.get("post_urn", point.id)),
         post_url=payload.get("post_url"),
         author_name=payload.get("author_name") or "",
@@ -54,7 +57,15 @@ def to_search_result(point: Any) -> SearchResult:
         is_company_post=bool(payload.get("is_company_post", False)),
         posted_ts=payload.get("posted_ts"),
         saved_ts=payload.get("saved_ts"),
+        ingested_at=payload.get("ingested_at"),
     )
+
+
+def _format_ts(ts: int | None) -> str:
+    """Render epoch seconds as a UTC ISO date for LLM context, or 'unknown'."""
+    if ts is None:
+        return "unknown"
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
 
 
 def synthesize_answer(
@@ -70,6 +81,7 @@ def synthesize_answer(
         (
             f"[{idx}] Author: {src.author_name or 'Unknown'}\n"
             f"URL: {src.post_url or 'N/A'}\n"
+            f"Posted: {_format_ts(src.posted_ts)}\n"
             f"Tags: {', '.join(src.ai_tags)}\n"
             f"Summary: {src.ai_summary}\n"
             f"Text: {src.post_text[:MAX_CONTEXT_CHARS]}"

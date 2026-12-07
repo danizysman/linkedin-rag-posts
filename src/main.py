@@ -20,11 +20,12 @@ from starlette.types import Receive, Scope, Send
 from src.config import Settings
 from src.db import (
     DateField,
+    SortField,
     ensure_collection,
     get_dense_model,
     get_qdrant_client,
     get_sparse_model,
-    hybrid_search,
+    search_posts,
 )
 from src.enrich import get_genai_client
 from src.ingest import ingest_export, ingest_records
@@ -52,6 +53,10 @@ class AskRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     author_name: str | None = None
     ai_tags: list[str] | None = None
+    after_ts: int | None = None
+    before_ts: int | None = None
+    date_field: DateField = "posted_ts"
+    sort_by: SortField = "relevance"
 
 
 class AskResponse(BaseModel):
@@ -285,17 +290,18 @@ async def ingest_endpoint(file: Annotated[UploadFile, File(...)]) -> IngestRespo
     dependencies=[Depends(require_bearer_auth)],
 )
 def search_endpoint(
-    q: Annotated[str, Query(min_length=1)],
+    q: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
     author_name: Annotated[str | None, Query()] = None,
     ai_tags: Annotated[list[str] | None, Query()] = None,
     after_ts: Annotated[int | None, Query()] = None,
     before_ts: Annotated[int | None, Query()] = None,
     date_field: Annotated[DateField, Query()] = "posted_ts",
+    sort_by: Annotated[SortField, Query()] = "relevance",
 ) -> SearchResponse:
-    """Hybrid dense + BM25 sparse search fused with RRF and optional payload/date filters."""
+    """Hybrid search (or query-less browse) with fuzzy author, tag, date, and sort options."""
     client = get_qdrant_client()
-    points = hybrid_search(
+    points = search_posts(
         client=client,
         query=q,
         limit=limit,
@@ -304,6 +310,7 @@ def search_endpoint(
         after_ts=after_ts,
         before_ts=before_ts,
         date_field=date_field,
+        sort_by=sort_by,
     )
     return SearchResponse(results=[to_search_result(pt) for pt in points])
 
@@ -316,12 +323,16 @@ def search_endpoint(
 def ask_endpoint(body: AskRequest) -> AskResponse:
     """Retrieve top-k hybrid results and synthesize a cited answer with gemini-3.8-flash."""
     client = get_qdrant_client()
-    points = hybrid_search(
+    points = search_posts(
         client=client,
         query=body.query,
         limit=body.top_k,
         author_name=body.author_name,
         ai_tags=body.ai_tags,
+        after_ts=body.after_ts,
+        before_ts=body.before_ts,
+        date_field=body.date_field,
+        sort_by=body.sort_by,
     )
     sources = [to_search_result(pt) for pt in points]
     answer = synthesize_answer(

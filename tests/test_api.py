@@ -74,7 +74,7 @@ def test_search_and_ask_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
         patch("src.main.ensure_collection"),
         patch("src.main.get_dense_model"),
         patch("src.main.get_sparse_model"),
-        patch("src.main.hybrid_search", return_value=[_mock_scored_point()]),
+        patch("src.main.search_posts", return_value=[_mock_scored_point()]),
         patch("src.main.get_genai_client", return_value=mock_genai),
         TestClient(app) as client,
     ):

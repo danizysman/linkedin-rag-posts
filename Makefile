@@ -1,4 +1,4 @@
-.PHONY: local ingest-local ingest-cloud deploy proxy test lint
+.PHONY: local ingest-local ingest-cloud backfill-local backfill-cloud deploy proxy test lint
 
 REGION ?= us-east4
 SERVICE ?= linkedin-saved-rag
@@ -19,6 +19,17 @@ ingest-cloud:
 		test -n "$$CLOUD_QDRANT_URL" && \
 		case "$$CLOUD_QDRANT_URL" in *localhost*|*127.0.0.1*) echo "CLOUD_QDRANT_URL must not be localhost" && exit 1;; esac && \
 		QDRANT_URL="$$CLOUD_QDRANT_URL" uv run python -m src.ingest data/
+
+backfill-local:
+	@docker start qdrant-local >/dev/null 2>&1 || true
+	QDRANT_URL=http://localhost:6333 QDRANT_API_KEY= uv run python -m scripts.backfill_index --reembed $(ARGS)
+
+backfill-cloud:
+	@test -f $(CLOUD_ENV_FILE) || (echo "Missing $(CLOUD_ENV_FILE). Copy .env.cloud.example to $(CLOUD_ENV_FILE)." && exit 1)
+	@set -a && . ./$(CLOUD_ENV_FILE) && set +a && \
+		test -n "$$CLOUD_QDRANT_URL" && \
+		case "$$CLOUD_QDRANT_URL" in *localhost*|*127.0.0.1*) echo "CLOUD_QDRANT_URL must not be localhost" && exit 1;; esac && \
+		QDRANT_URL="$$CLOUD_QDRANT_URL" uv run python -m scripts.backfill_index --reembed $(ARGS)
 
 deploy:
 	@test -f $(CLOUD_ENV_FILE) || (echo "Missing $(CLOUD_ENV_FILE). Copy .env.cloud.example to $(CLOUD_ENV_FILE)." && exit 1)

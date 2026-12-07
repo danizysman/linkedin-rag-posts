@@ -193,7 +193,7 @@ def test_bearer_auth_fails_closed_and_protects_all_gated_routes(
             assert ingest_resp.status_code == 200
 
         with (
-            patch("src.main.hybrid_search", return_value=[fake_point]),
+            patch("src.main.search_posts", return_value=[fake_point]),
             patch("src.main.get_genai_client", return_value=mock_genai),
         ):
             assert (
@@ -501,8 +501,8 @@ def test_ingest_export_graceful_llm_fallback_on_api_error(tmp_path: Path) -> Non
     assert manifest.new_count == 2
     assert manifest.failed_count == 0
     assert mock_embed.call_args.args[0] == [
-        "Raw post body preserved on Gemini failure.",
-        "Image alt fallback text",
+        "Author: Alice\n\nRaw post body preserved on Gemini failure.",
+        "Author: Bob\n\nImage alt fallback text",
     ]
 
     stored = qdrant.retrieve(

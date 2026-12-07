@@ -70,7 +70,7 @@ def test_search_endpoint_forwards_date_filters(monkeypatch: pytest.MonkeyPatch) 
         patch("src.main.ensure_collection"),
         patch("src.main.get_dense_model"),
         patch("src.main.get_sparse_model"),
-        patch("src.main.hybrid_search", return_value=[]) as mock_search,
+        patch("src.main.search_posts", return_value=[]) as mock_search,
         TestClient(app) as client,
     ):
         resp = client.get(

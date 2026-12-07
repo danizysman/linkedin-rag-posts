@@ -30,7 +30,7 @@ def _mock_point() -> SimpleNamespace:
 def test_mcp_search_saved_posts() -> None:
     with (
         patch("src.mcp_server.get_qdrant_client"),
-        patch("src.mcp_server.hybrid_search", return_value=[_mock_point()]) as mock_search,
+        patch("src.mcp_server.search_posts", return_value=[_mock_point()]) as mock_search,
     ):
         results = search_saved_posts(
             q="hybrid search",
@@ -50,7 +50,7 @@ def test_mcp_search_saved_posts() -> None:
 def test_mcp_ask_saved_posts() -> None:
     with (
         patch("src.mcp_server.get_qdrant_client"),
-        patch("src.mcp_server.hybrid_search", return_value=[_mock_point()]),
+        patch("src.mcp_server.search_posts", return_value=[_mock_point()]),
         patch(
             "src.mcp_server.synthesize_answer",
             return_value="Use Qdrant [Alice](https://www.linkedin.com/feed/update/urn:li:activity:42).",

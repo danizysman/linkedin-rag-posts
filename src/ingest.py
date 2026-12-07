@@ -26,9 +26,11 @@ from src.db import (
     deduplicate_and_validate_posts,
     embed_texts,
     ensure_collection,
+    extract_urn_timestamp,
     get_existing_ids,
     get_qdrant_client,
     make_point_id,
+    normalize_author_name,
 )
 from src.enrich import PostEnrichment, enrich_post, get_genai_client
 from src.schemas.exports import IngestionManifest
@@ -95,12 +97,18 @@ def parse_timestamp(value: Any) -> int | None:
     return None
 
 
+UNKNOWN_AUTHOR = "Unknown Author"
+
+
 def _build_embedding_text(record: dict[str, Any], ai_tags: list[str], ai_summary: str) -> str:
-    """Combine post text (or image alt fallback) with AI summary and tags for embedding."""
+    """Combine author, post text (or image alt fallback), AI summary, and tags for embedding."""
     base_text = (record.get("post_text") or "").strip() or (
         record.get("post_image_alt") or ""
     ).strip()
-    parts = [base_text] if base_text else []
+    author = (record.get("author_name") or "").strip()
+    parts = [f"Author: {author}"] if author and author != UNKNOWN_AUTHOR else []
+    if base_text:
+        parts.append(base_text)
     if ai_summary:
         parts.append(f"Summary: {ai_summary}")
     if ai_tags:
@@ -127,16 +135,20 @@ def _build_payload(
     updated_at: int | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Qdrant payload fields from a LinkedIn post record."""
-    posted_ts = _first_parsed_timestamp(record, ("posted_ts", "posted_date", "posted_time", "date"))
+    posted_ts = _first_parsed_timestamp(
+        record, ("posted_ts", "posted_date", "posted_time", "date")
+    ) or extract_urn_timestamp(record.get("post_urn"))
     saved_ts = _first_parsed_timestamp(record, ("saved_ts", "saved_at", "scraped_at", "timestamp"))
     author_profile_url = record.get("author_profile_url")
     if author_profile_url is None:
         author_profile_url = record.get("author_url")
+    author_name = record.get("author_name") or ""
 
     payload: dict[str, Any] = {
         "post_urn": record.get("post_urn"),
         "post_url": record.get("post_url"),
-        "author_name": record.get("author_name") or "",
+        "author_name": author_name,
+        "author_name_norm": normalize_author_name(author_name),
         "author_profile_url": author_profile_url,
         "author_headline": record.get("author_headline"),
         "post_text": record.get("post_text") or "",
