@@ -100,3 +100,39 @@ def test_ingest_isolates_failed_post_in_concurrent_batch() -> None:
         make_point_id("urn:li:activity:10"),
         make_point_id("urn:li:activity:12"),
     }
+
+
+def test_ingest_records_populates_v2_defaults() -> None:
+    qdrant = QdrantClient(":memory:")
+    records = [
+        {
+            "post_urn": "urn:li:activity:20",
+            "post_text": "Fresh ingest default check",
+            "author_name": "Alice",
+        }
+    ]
+    with (
+        patch(
+            "src.ingest.enrich_post",
+            return_value=PostEnrichment(ai_tags=["ai"], ai_summary="Summary."),
+        ),
+        patch("src.ingest.embed_texts", side_effect=_fake_embed),
+    ):
+        result = ingest_records(records, qdrant_client=qdrant)
+
+    assert result == {"ingested": 1, "skipped": 0, "failed": 0}
+    stored = qdrant.retrieve(
+        collection_name="linkedin_posts",
+        ids=[make_point_id("urn:li:activity:20")],
+        with_payload=True,
+    )
+    assert len(stored) == 1
+    payload = stored[0].payload
+    assert payload is not None
+    assert payload["user_tags"] == []
+    assert payload["user_notes"] == ""
+    assert payload["collections"] == []
+    assert payload["is_read"] is False
+    assert payload["is_starred"] is False
+    assert payload["annotated_at"] is None
+    assert payload["content_type"] == "post"

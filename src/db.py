@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -48,7 +48,22 @@ PAYLOAD_INDEXES: list[tuple[str, models.PayloadSchemaType | models.TextIndexPara
     ("posted_ts", models.PayloadSchemaType.INTEGER),
     ("saved_ts", models.PayloadSchemaType.INTEGER),
     ("ingested_at", models.PayloadSchemaType.INTEGER),
+    ("user_tags", models.PayloadSchemaType.KEYWORD),
+    ("collections", models.PayloadSchemaType.KEYWORD),
+    ("is_read", models.PayloadSchemaType.BOOL),
+    ("is_starred", models.PayloadSchemaType.BOOL),
+    ("annotated_at", models.PayloadSchemaType.INTEGER),
+    ("content_type", models.PayloadSchemaType.KEYWORD),
 ]
+
+USER_ANNOTATION_FIELDS: tuple[str, ...] = (
+    "user_tags",
+    "user_notes",
+    "collections",
+    "is_read",
+    "is_starred",
+    "annotated_at",
+)
 
 # LinkedIn activity/share/ugcPost IDs are Snowflake-style: the top 41 bits are epoch ms.
 _SNOWFLAKE_URN_RE = re.compile(r"^urn:li:(?:activity|share|ugcPost):(\d+)$")
@@ -84,10 +99,11 @@ def extract_urn_timestamp(post_urn: str | None) -> int | None:
 
 @dataclass(frozen=True)
 class ExistingPointMeta:
-    """Stored fingerprint and initial ingestion timestamp for an existing Qdrant point."""
+    """Stored fingerprint, initial ingestion timestamp, and preserved V2 annotations."""
 
     content_sha256: str | None
     ingested_at: int | None
+    annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -100,6 +116,7 @@ class ClassifiedPost:
     classification: PostClassification
     ingested_at: int
     updated_at: int
+    preserved_annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -146,6 +163,30 @@ def _parse_optional_int(value: Any) -> int | None:
     if isinstance(value, (int, float)):
         return int(value)
     return None
+
+
+def extract_preserved_annotations(payload: dict[str, Any] | None) -> dict[str, Any]:
+    """Return mutable V2 user annotation fields with clean defaults for missing values."""
+    source = payload or {}
+    raw_tags = source.get("user_tags")
+    raw_collections = source.get("collections")
+    raw_notes = source.get("user_notes")
+    raw_is_read = source.get("is_read")
+    raw_is_starred = source.get("is_starred")
+    return {
+        "user_tags": (
+            [str(tag) for tag in raw_tags if tag is not None] if isinstance(raw_tags, list) else []
+        ),
+        "user_notes": raw_notes if isinstance(raw_notes, str) else "",
+        "collections": (
+            [str(col) for col in raw_collections if col is not None]
+            if isinstance(raw_collections, list)
+            else []
+        ),
+        "is_read": raw_is_read if isinstance(raw_is_read, bool) else False,
+        "is_starred": raw_is_starred if isinstance(raw_is_starred, bool) else False,
+        "annotated_at": _parse_optional_int(source.get("annotated_at")),
+    }
 
 
 def _extract_raw_urn(row: dict[str, Any]) -> str | None:
@@ -286,7 +327,7 @@ def get_existing_point_metadata(
     collection_name: str = COLLECTION_NAME,
     chunk_size: int = 500,
 ) -> dict[str, ExistingPointMeta]:
-    """Batch-retrieve content_sha256 and ingested_at metadata for existing Qdrant point IDs."""
+    """Batch-retrieve fingerprint, ingestion timestamp, and V2 annotations for existing points."""
     if not point_ids:
         return {}
     metadata: dict[str, ExistingPointMeta] = {}
@@ -295,7 +336,7 @@ def get_existing_point_metadata(
         points = client.retrieve(
             collection_name=collection_name,
             ids=chunk,
-            with_payload=["content_sha256", "ingested_at"],
+            with_payload=["content_sha256", "ingested_at", *USER_ANNOTATION_FIELDS],
             with_vectors=False,
         )
         for pt in points:
@@ -305,6 +346,7 @@ def get_existing_point_metadata(
             metadata[str(pt.id)] = ExistingPointMeta(
                 content_sha256=content_sha256,
                 ingested_at=_parse_optional_int(payload.get("ingested_at")),
+                annotations=extract_preserved_annotations(payload),
             )
     return metadata
 
@@ -357,18 +399,21 @@ def classify_posts(
             classification: PostClassification = "new"
             ingested_at = effective_now
             updated_at = effective_now
+            preserved_annotations = extract_preserved_annotations(None)
         elif existing.content_sha256 != content_sha256:
             classification = "updated"
             ingested_at = (
                 existing.ingested_at if existing.ingested_at is not None else effective_now
             )
             updated_at = effective_now
+            preserved_annotations = extract_preserved_annotations(existing.annotations)
         else:
             classification = "skipped"
             ingested_at = (
                 existing.ingested_at if existing.ingested_at is not None else effective_now
             )
             updated_at = ingested_at
+            preserved_annotations = extract_preserved_annotations(existing.annotations)
 
         classified.append(
             ClassifiedPost(
@@ -378,6 +423,7 @@ def classify_posts(
                 classification=classification,
                 ingested_at=ingested_at,
                 updated_at=updated_at,
+                preserved_annotations=preserved_annotations,
             )
         )
     return classified

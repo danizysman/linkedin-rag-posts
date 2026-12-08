@@ -133,10 +133,10 @@ To keep DuckDB analytics fast (under 150 ms) without scanning thousands of small
 
 ## 6. Elephant / Goldfish Implementation Slices
 
-- **Goldfish 1 — Payload Indexes & Ingest Preservation:**
-  - Add new Qdrant payload indexes (`user_tags`, `collections`, `is_read`, `is_starred`, `annotated_at`, `content_type`) idempotently in the database initialization layer.
-  - Preserve user annotation fields on `post_text` updates during ingestion.
-  - Add unit tests verifying index creation and re-ingestion field preservation.
+- [x] **Goldfish 1 — Payload Indexes & Ingest Preservation:**
+  - [x] Add new Qdrant payload indexes (`user_tags`, `collections`, `is_read`, `is_starred`, `annotated_at`, `content_type`) idempotently in the database initialization layer.
+  - [x] Preserve user annotation fields on `post_text` updates during ingestion.
+  - [x] Add unit tests verifying index creation and re-ingestion field preservation.
 - **Goldfish 2 — Annotation Mutation & Audit Log:**
   - Implement `PATCH /v1/posts/{post_urn}` and MCP `annotate_post` via a shared mutation helper, writing append-only JSONL events to GCS.
   - Add unit tests for tag normalization, set arithmetic, length validation, and 404 handling.
