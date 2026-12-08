@@ -8,7 +8,8 @@ import re
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -18,6 +19,7 @@ from qdrant_client import QdrantClient, models
 
 from src.config import Settings
 from src.schemas.exports import FailedRowRecord, RawSavedPost
+from src.schemas.facets import FACET_FIELDS, FacetField, FacetsResponse, FacetValueCount
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +30,19 @@ SPARSE_MODEL_NAME = "Qdrant/bm25"
 
 DateField = Literal["posted_ts", "saved_ts", "ingested_at"]
 SortField = Literal["relevance", "posted_ts", "saved_ts", "ingested_at"]
+FilterMode = Literal["any", "all"]
 PostClassification = Literal["new", "updated", "skipped"]
 VALID_DATE_FIELDS = {"posted_ts", "saved_ts", "ingested_at"}
 VALID_SORT_FIELDS = {"relevance", "posted_ts", "saved_ts", "ingested_at"}
+VALID_FILTER_MODES = {"any", "all"}
+
+FACET_FIELD_KEYS: dict[FacetField, str] = {
+    "tags": "ai_tags",
+    "user_tags": "user_tags",
+    "collections": "collections",
+    "author_name_norm": "author_name_norm",
+    "content_type": "content_type",
+}
 
 PAYLOAD_INDEXES: list[tuple[str, models.PayloadSchemaType | models.TextIndexParams]] = [
     ("author_name", models.PayloadSchemaType.KEYWORD),
@@ -48,7 +60,22 @@ PAYLOAD_INDEXES: list[tuple[str, models.PayloadSchemaType | models.TextIndexPara
     ("posted_ts", models.PayloadSchemaType.INTEGER),
     ("saved_ts", models.PayloadSchemaType.INTEGER),
     ("ingested_at", models.PayloadSchemaType.INTEGER),
+    ("user_tags", models.PayloadSchemaType.KEYWORD),
+    ("collections", models.PayloadSchemaType.KEYWORD),
+    ("is_read", models.PayloadSchemaType.BOOL),
+    ("is_starred", models.PayloadSchemaType.BOOL),
+    ("annotated_at", models.PayloadSchemaType.INTEGER),
+    ("content_type", models.PayloadSchemaType.KEYWORD),
 ]
+
+USER_ANNOTATION_FIELDS: tuple[str, ...] = (
+    "user_tags",
+    "user_notes",
+    "collections",
+    "is_read",
+    "is_starred",
+    "annotated_at",
+)
 
 # LinkedIn activity/share/ugcPost IDs are Snowflake-style: the top 41 bits are epoch ms.
 _SNOWFLAKE_URN_RE = re.compile(r"^urn:li:(?:activity|share|ugcPost):(\d+)$")
@@ -84,10 +111,11 @@ def extract_urn_timestamp(post_urn: str | None) -> int | None:
 
 @dataclass(frozen=True)
 class ExistingPointMeta:
-    """Stored fingerprint and initial ingestion timestamp for an existing Qdrant point."""
+    """Stored fingerprint, initial ingestion timestamp, and preserved V2 annotations."""
 
     content_sha256: str | None
     ingested_at: int | None
+    annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -100,6 +128,7 @@ class ClassifiedPost:
     classification: PostClassification
     ingested_at: int
     updated_at: int
+    preserved_annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -146,6 +175,30 @@ def _parse_optional_int(value: Any) -> int | None:
     if isinstance(value, (int, float)):
         return int(value)
     return None
+
+
+def extract_preserved_annotations(payload: dict[str, Any] | None) -> dict[str, Any]:
+    """Return mutable V2 user annotation fields with clean defaults for missing values."""
+    source = payload or {}
+    raw_tags = source.get("user_tags")
+    raw_collections = source.get("collections")
+    raw_notes = source.get("user_notes")
+    raw_is_read = source.get("is_read")
+    raw_is_starred = source.get("is_starred")
+    return {
+        "user_tags": (
+            [str(tag) for tag in raw_tags if tag is not None] if isinstance(raw_tags, list) else []
+        ),
+        "user_notes": raw_notes if isinstance(raw_notes, str) else "",
+        "collections": (
+            [str(col) for col in raw_collections if col is not None]
+            if isinstance(raw_collections, list)
+            else []
+        ),
+        "is_read": raw_is_read if isinstance(raw_is_read, bool) else False,
+        "is_starred": raw_is_starred if isinstance(raw_is_starred, bool) else False,
+        "annotated_at": _parse_optional_int(source.get("annotated_at")),
+    }
 
 
 def _extract_raw_urn(row: dict[str, Any]) -> str | None:
@@ -286,7 +339,7 @@ def get_existing_point_metadata(
     collection_name: str = COLLECTION_NAME,
     chunk_size: int = 500,
 ) -> dict[str, ExistingPointMeta]:
-    """Batch-retrieve content_sha256 and ingested_at metadata for existing Qdrant point IDs."""
+    """Batch-retrieve fingerprint, ingestion timestamp, and V2 annotations for existing points."""
     if not point_ids:
         return {}
     metadata: dict[str, ExistingPointMeta] = {}
@@ -295,7 +348,7 @@ def get_existing_point_metadata(
         points = client.retrieve(
             collection_name=collection_name,
             ids=chunk,
-            with_payload=["content_sha256", "ingested_at"],
+            with_payload=["content_sha256", "ingested_at", *USER_ANNOTATION_FIELDS],
             with_vectors=False,
         )
         for pt in points:
@@ -305,6 +358,7 @@ def get_existing_point_metadata(
             metadata[str(pt.id)] = ExistingPointMeta(
                 content_sha256=content_sha256,
                 ingested_at=_parse_optional_int(payload.get("ingested_at")),
+                annotations=extract_preserved_annotations(payload),
             )
     return metadata
 
@@ -357,18 +411,21 @@ def classify_posts(
             classification: PostClassification = "new"
             ingested_at = effective_now
             updated_at = effective_now
+            preserved_annotations = extract_preserved_annotations(None)
         elif existing.content_sha256 != content_sha256:
             classification = "updated"
             ingested_at = (
                 existing.ingested_at if existing.ingested_at is not None else effective_now
             )
             updated_at = effective_now
+            preserved_annotations = extract_preserved_annotations(existing.annotations)
         else:
             classification = "skipped"
             ingested_at = (
                 existing.ingested_at if existing.ingested_at is not None else effective_now
             )
             updated_at = ingested_at
+            preserved_annotations = extract_preserved_annotations(existing.annotations)
 
         classified.append(
             ClassifiedPost(
@@ -378,6 +435,7 @@ def classify_posts(
                 classification=classification,
                 ingested_at=ingested_at,
                 updated_at=updated_at,
+                preserved_annotations=preserved_annotations,
             )
         )
     return classified
@@ -398,16 +456,38 @@ def embed_texts(
     return dense_vecs, sparse_vecs
 
 
+def _normalize_filter_values(values: list[str] | None) -> list[str]:
+    """Strip, lowercase, deduplicate, and drop blank items from string filter lists."""
+    if not values:
+        return []
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in values:
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return normalized
+
+
 def build_filter(
     author_name: str | None = None,
     ai_tags: list[str] | None = None,
     after_ts: int | None = None,
     before_ts: int | None = None,
     date_field: DateField = "posted_ts",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
 ) -> models.Filter | None:
-    """Build an optional Qdrant Filter for author_name, ai_tags, and timestamp range."""
+    """Build an optional Qdrant Filter across V1 and V2 post metadata predicates."""
     if date_field not in VALID_DATE_FIELDS:
         raise ValueError(f"Unsupported date_field: {date_field}")
+    if filter_mode not in VALID_FILTER_MODES:
+        raise ValueError(f"Unsupported filter_mode: {filter_mode}")
 
     conditions: list[models.Condition] = []
     if author_name and author_name.strip():
@@ -426,15 +506,67 @@ def build_filter(
                 )
             )
         conditions.append(models.Filter(should=author_conditions))
-    if ai_tags:
-        normalized = [tag.strip().lower() for tag in ai_tags if tag.strip()]
-        if normalized:
+
+    normalized_ai_tags = _normalize_filter_values(ai_tags)
+    if normalized_ai_tags:
+        conditions.append(
+            models.FieldCondition(
+                key="ai_tags",
+                match=models.MatchAny(any=normalized_ai_tags),
+            )
+        )
+
+    normalized_user_tags = _normalize_filter_values(user_tags)
+    if normalized_user_tags:
+        if filter_mode == "all":
+            for tag in normalized_user_tags:
+                conditions.append(
+                    models.FieldCondition(
+                        key="user_tags",
+                        match=models.MatchValue(value=tag),
+                    )
+                )
+        else:
             conditions.append(
                 models.FieldCondition(
-                    key="ai_tags",
-                    match=models.MatchAny(any=normalized),
+                    key="user_tags",
+                    match=models.MatchAny(any=normalized_user_tags),
                 )
             )
+
+    normalized_collections = _normalize_filter_values(collections)
+    if normalized_collections:
+        conditions.append(
+            models.FieldCondition(
+                key="collections",
+                match=models.MatchAny(any=normalized_collections),
+            )
+        )
+
+    if is_read is not None:
+        conditions.append(
+            models.FieldCondition(
+                key="is_read",
+                match=models.MatchValue(value=is_read),
+            )
+        )
+
+    if is_starred is not None:
+        conditions.append(
+            models.FieldCondition(
+                key="is_starred",
+                match=models.MatchValue(value=is_starred),
+            )
+        )
+
+    if content_type and content_type.strip():
+        conditions.append(
+            models.FieldCondition(
+                key="content_type",
+                match=models.MatchValue(value=content_type.strip().lower()),
+            )
+        )
+
     if after_ts is not None or before_ts is not None:
         conditions.append(
             models.FieldCondition(
@@ -443,6 +575,90 @@ def build_filter(
             )
         )
     return models.Filter(must=conditions) if conditions else None
+
+
+def get_facets(
+    client: QdrantClient,
+    *,
+    fields: Sequence[FacetField] | None = None,
+    limit: int = 25,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    collection: str | None = None,
+    posted_after: int | None = None,
+    posted_before: int | None = None,
+    collection_name: str = COLLECTION_NAME,
+) -> FacetsResponse:
+    """Query Qdrant facet counts across supported fields with optional filter scoping."""
+    if limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}.")
+
+    target_fields = tuple(FACET_FIELDS) if fields is None else tuple(fields)
+    for field_name in target_fields:
+        if field_name not in FACET_FIELD_KEYS:
+            raise ValueError(f"Unsupported facet field: {field_name}")
+
+    facet_filter = build_filter(
+        collections=[collection] if collection and collection.strip() else None,
+        is_read=is_read,
+        is_starred=is_starred,
+        after_ts=posted_after,
+        before_ts=posted_before,
+        date_field="posted_ts",
+    )
+    if not client.collection_exists(collection_name):
+        return FacetsResponse(
+            total_matching=0,
+            facets={field_name: [] for field_name in target_fields},
+        )
+
+    total_matching = client.count(
+        collection_name=collection_name,
+        count_filter=facet_filter,
+        exact=True,
+    ).count
+
+    facets: dict[FacetField, list[FacetValueCount]] = {}
+    for field_name in target_fields:
+        try:
+            response = client.facet(
+                collection_name=collection_name,
+                key=FACET_FIELD_KEYS[field_name],
+                facet_filter=facet_filter,
+                limit=limit,
+            )
+            facets[field_name] = [
+                FacetValueCount(value=str(hit.value), count=hit.count)
+                for hit in response.hits
+                if hit.value is not None
+            ]
+        except Exception as exc:
+            if field_name != "author_name_norm":
+                raise
+            logger.warning(
+                "Facet on %s failed (%s); falling back to keyword author_name.",
+                field_name,
+                exc,
+            )
+            fallback_resp = client.facet(
+                collection_name=collection_name,
+                key="author_name",
+                facet_filter=facet_filter,
+                limit=limit,
+            )
+            merged_counts: dict[str, int] = {}
+            for hit in fallback_resp.hits:
+                if hit.value is None:
+                    continue
+                norm = normalize_author_name(str(hit.value)) or str(hit.value).strip().lower()
+                if norm:
+                    merged_counts[norm] = merged_counts.get(norm, 0) + hit.count
+            facets[field_name] = [
+                FacetValueCount(value=val, count=cnt)
+                for val, cnt in sorted(merged_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            ][:limit]
+
+    return FacetsResponse(total_matching=total_matching, facets=facets)
 
 
 def hybrid_search(
@@ -454,6 +670,13 @@ def hybrid_search(
     after_ts: int | None = None,
     before_ts: int | None = None,
     date_field: DateField = "posted_ts",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
+    group_by_author: bool = False,
     collection_name: str = COLLECTION_NAME,
 ) -> list[models.ScoredPoint]:
     """Run hybrid dense + BM25 sparse search fused with Reciprocal Rank Fusion."""
@@ -470,25 +693,58 @@ def hybrid_search(
         after_ts=after_ts,
         before_ts=before_ts,
         date_field=date_field,
+        user_tags=user_tags,
+        filter_mode=filter_mode,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+        content_type=content_type,
     )
-    prefetch_limit = max(limit * 3, 20)
+    prefetch_limit = max(limit * 5, 50) if group_by_author else max(limit * 3, 20)
+    prefetch = [
+        models.Prefetch(
+            query=dense_query,
+            using="dense",
+            limit=prefetch_limit,
+            filter=query_filter,
+        ),
+        models.Prefetch(
+            query=sparse_query,
+            using="sparse",
+            limit=prefetch_limit,
+            filter=query_filter,
+        ),
+    ]
+
+    if group_by_author:
+        try:
+            grouped = client.query_points_groups(
+                collection_name=collection_name,
+                group_by="author_name_norm",
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=limit,
+                group_size=1,
+                with_payload=True,
+            )
+            return [hit for group in grouped.groups for hit in group.hits][:limit]
+        except Exception as exc:  # noqa: BLE001 - e.g. Qdrant Cloud rejects TEXT group_by
+            logger.warning(
+                "Grouped hybrid query on author_name_norm failed (%s); deduplicating in Python.",
+                exc,
+            )
+            response = client.query_points(
+                collection_name=collection_name,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=prefetch_limit,
+                with_payload=True,
+            )
+            return _dedupe_by_author(response.points, limit)
 
     response = client.query_points(
         collection_name=collection_name,
-        prefetch=[
-            models.Prefetch(
-                query=dense_query,
-                using="dense",
-                limit=prefetch_limit,
-                filter=query_filter,
-            ),
-            models.Prefetch(
-                query=sparse_query,
-                using="sparse",
-                limit=prefetch_limit,
-                filter=query_filter,
-            ),
-        ],
+        prefetch=prefetch,
         query=models.FusionQuery(fusion=models.Fusion.RRF),
         limit=limit,
         with_payload=True,
@@ -504,6 +760,33 @@ def _sort_key_desc(field: str):
         return (0, -value) if value is not None else (1, 0)
 
     return _key
+
+
+def _author_group_key(point: Any) -> str:
+    """Return canonical author grouping key for browse-mode deduplication."""
+    payload = point.payload or {}
+    norm = payload.get("author_name_norm")
+    if isinstance(norm, str) and norm.strip():
+        return norm.strip()
+    raw_author = payload.get("author_name")
+    if isinstance(raw_author, str) and raw_author.strip():
+        return normalize_author_name(raw_author) or raw_author.strip().lower()
+    return f"__point__:{getattr(point, 'id', '')}"
+
+
+def _dedupe_by_author(records: list[Any], limit: int) -> list[Any]:
+    """Keep at most one record per author while preserving input ordering."""
+    seen: set[str] = set()
+    deduped: list[Any] = []
+    for record in records:
+        key = _author_group_key(record)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(record)
+        if len(deduped) >= limit:
+            break
+    return deduped
 
 
 def _scroll_all(
@@ -529,6 +812,57 @@ def _scroll_all(
             return records
 
 
+def _browse_grouped_by_author(
+    client: QdrantClient,
+    collection_name: str,
+    base_filter: models.Filter | None,
+    sort_by: DateField,
+    limit: int,
+) -> list[Any]:
+    """Browse newest-first keeping at most one post per author via Qdrant grouping."""
+    try:
+        grouped = client.query_points_groups(
+            collection_name=collection_name,
+            group_by="author_name_norm",
+            query=models.OrderByQuery(
+                order_by=models.OrderBy(key=sort_by, direction=models.Direction.DESC)
+            ),
+            query_filter=base_filter,
+            limit=limit,
+            group_size=1,
+            with_payload=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - e.g. missing range index on older collections
+        logger.warning(
+            "order_by grouped query on %s failed (%s); sorting in Python.",
+            sort_by,
+            exc,
+        )
+        records = _scroll_all(client, collection_name, base_filter)
+        return _dedupe_by_author(sorted(records, key=_sort_key_desc(sort_by)), limit)
+
+    results: list[Any] = [hit for group in grouped.groups for hit in group.hits][:limit]
+    remaining = limit - len(results)
+    if remaining > 0:
+        seen_authors = {_author_group_key(item) for item in results}
+        null_condition = models.IsEmptyCondition(is_empty=models.PayloadField(key=sort_by))
+        must = list(base_filter.must or []) if base_filter is not None else []
+        undated = _scroll_all(
+            client,
+            collection_name,
+            models.Filter(must=[*must, null_condition]),
+        )
+        for item in undated:
+            key = _author_group_key(item)
+            if key in seen_authors:
+                continue
+            seen_authors.add(key)
+            results.append(item)
+            if len(results) >= limit:
+                break
+    return results
+
+
 def browse_posts(
     client: QdrantClient,
     limit: int = 10,
@@ -538,8 +872,15 @@ def browse_posts(
     after_ts: int | None = None,
     before_ts: int | None = None,
     date_field: DateField = "posted_ts",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
+    group_by_author: bool = False,
     collection_name: str = COLLECTION_NAME,
-) -> list[models.Record]:
+) -> list[Any]:
     """List filtered posts newest-first by a timestamp field without a text query.
 
     Qdrant's order_by skips points whose sort field is null, so those are appended after
@@ -554,7 +895,22 @@ def browse_posts(
         after_ts=after_ts,
         before_ts=before_ts,
         date_field=date_field,
+        user_tags=user_tags,
+        filter_mode=filter_mode,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+        content_type=content_type,
     )
+    if group_by_author:
+        return _browse_grouped_by_author(
+            client=client,
+            collection_name=collection_name,
+            base_filter=base_filter,
+            sort_by=sort_by,
+            limit=limit,
+        )
+
     try:
         ordered, _ = client.scroll(
             collection_name=collection_name,
@@ -595,6 +951,13 @@ def search_posts(
     before_ts: int | None = None,
     date_field: DateField = "posted_ts",
     sort_by: SortField = "relevance",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
+    group_by_author: bool = False,
     collection_name: str = COLLECTION_NAME,
 ) -> list[models.ScoredPoint | models.Record]:
     """Search or browse saved posts.
@@ -612,6 +975,13 @@ def search_posts(
         "after_ts": after_ts,
         "before_ts": before_ts,
         "date_field": date_field,
+        "user_tags": user_tags,
+        "filter_mode": filter_mode,
+        "collections": collections,
+        "is_read": is_read,
+        "is_starred": is_starred,
+        "content_type": content_type,
+        "group_by_author": group_by_author,
     }
     text = (query or "").strip()
     if not text:

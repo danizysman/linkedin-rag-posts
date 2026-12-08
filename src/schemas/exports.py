@@ -35,6 +35,7 @@ class RawSavedPost(BaseModel):
     has_image: bool = False
     has_video: bool = False
     is_company_post: bool = False
+    content_type: str | None = None
     post_image_url: str | None = None
     posted_date: str | None = None
     posted_time: str | None = None

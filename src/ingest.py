@@ -26,6 +26,7 @@ from src.db import (
     deduplicate_and_validate_posts,
     embed_texts,
     ensure_collection,
+    extract_preserved_annotations,
     extract_urn_timestamp,
     get_existing_ids,
     get_qdrant_client,
@@ -125,6 +126,19 @@ def _first_parsed_timestamp(record: dict[str, Any], keys: tuple[str, ...]) -> in
     return None
 
 
+def _resolve_content_type(record: dict[str, Any]) -> str:
+    """Resolve normalized content_type from record metadata, defaulting to 'post'."""
+    raw = record.get("content_type")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    post_urn = record.get("post_urn")
+    if isinstance(post_urn, str) and post_urn.strip().startswith("urn:li:article:"):
+        return "article"
+    if record.get("has_video"):
+        return "video"
+    return "post"
+
+
 def _build_payload(
     record: dict[str, Any],
     ai_tags: list[str],
@@ -133,6 +147,7 @@ def _build_payload(
     content_sha256: str | None = None,
     ingested_at: int | None = None,
     updated_at: int | None = None,
+    preserved_annotations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Qdrant payload fields from a LinkedIn post record."""
     posted_ts = _first_parsed_timestamp(
@@ -143,6 +158,7 @@ def _build_payload(
     if author_profile_url is None:
         author_profile_url = record.get("author_url")
     author_name = record.get("author_name") or ""
+    annotations = extract_preserved_annotations(preserved_annotations)
 
     payload: dict[str, Any] = {
         "post_urn": record.get("post_urn"),
@@ -157,12 +173,14 @@ def _build_payload(
         "has_image": bool(record.get("has_image", False)),
         "has_video": bool(record.get("has_video", False)),
         "is_company_post": bool(record.get("is_company_post", False)),
+        "content_type": _resolve_content_type(record),
         "post_image_alt": record.get("post_image_alt"),
         "posted_time": record.get("posted_time"),
         "posted_date": record.get("posted_date"),
         "posted_ts": posted_ts,
         "saved_ts": saved_ts,
         "connection_degree": record.get("connection_degree"),
+        **annotations,
     }
 
     resolved_sha = content_sha256 if content_sha256 is not None else record.get("content_sha256")
@@ -351,6 +369,7 @@ async def _embed_and_upsert_deltas(
                     content_sha256=item.content_sha256,
                     ingested_at=item.ingested_at,
                     updated_at=item.updated_at,
+                    preserved_annotations=item.preserved_annotations,
                 ),
             )
             for item, enrichment, record, dense_vec, sparse_vec in zip(

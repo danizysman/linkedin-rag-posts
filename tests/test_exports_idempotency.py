@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -13,6 +15,7 @@ from src.config import Settings, get_settings
 from src.db import (
     COLLECTION_NAME,
     DENSE_VECTOR_SIZE,
+    PAYLOAD_INDEXES,
     classify_posts,
     compute_content_sha256,
     deduplicate_and_validate_posts,
@@ -21,6 +24,8 @@ from src.db import (
     get_qdrant_client,
     make_point_id,
 )
+from src.enrich import PostEnrichment
+from src.ingest import ingest_export
 from src.schemas import FailedRowSummary, IngestionManifest, RawSavedPost
 
 
@@ -390,3 +395,217 @@ def test_get_existing_point_metadata_batches_across_chunks() -> None:
     assert point_ids[4] not in meta
     assert meta[point_ids[2]].content_sha256 == "sha-2"
     assert meta[point_ids[2]].ingested_at == 1_700_000_002
+
+
+def test_ensure_collection_creates_v2_payload_indexes_idempotently() -> None:
+    expected_v2 = {
+        "user_tags": models.PayloadSchemaType.KEYWORD,
+        "collections": models.PayloadSchemaType.KEYWORD,
+        "is_read": models.PayloadSchemaType.BOOL,
+        "is_starred": models.PayloadSchemaType.BOOL,
+        "annotated_at": models.PayloadSchemaType.INTEGER,
+        "content_type": models.PayloadSchemaType.KEYWORD,
+    }
+    index_map = dict(PAYLOAD_INDEXES)
+    for field_name, schema_type in expected_v2.items():
+        assert index_map[field_name] == schema_type
+
+    # Fresh collection creates all V1 + V2 payload indexes
+    fresh_client = MagicMock()
+    fresh_client.collection_exists.return_value = False
+    ensure_collection(fresh_client, collection_name="posts_v2")
+    fresh_client.create_collection.assert_called_once()
+    created_fresh = {
+        call.kwargs["field_name"]: call.kwargs["field_schema"]
+        for call in fresh_client.create_payload_index.call_args_list
+    }
+    assert created_fresh == index_map
+
+    # Existing V1 collection only creates the missing V2 payload indexes
+    v1_only_keys = {name: object() for name in index_map if name not in expected_v2}
+    upgrade_client = MagicMock()
+    upgrade_client.collection_exists.return_value = True
+    upgrade_client.get_collection.return_value = SimpleNamespace(payload_schema=v1_only_keys)
+    ensure_collection(upgrade_client, collection_name="posts_v2")
+    upgrade_client.create_collection.assert_not_called()
+    created_upgrade = {
+        call.kwargs["field_name"]: call.kwargs["field_schema"]
+        for call in upgrade_client.create_payload_index.call_args_list
+    }
+    assert created_upgrade == expected_v2
+
+    # Already-indexed V2 collection makes zero create_payload_index calls
+    idempotent_client = MagicMock()
+    idempotent_client.collection_exists.return_value = True
+    idempotent_client.get_collection.return_value = SimpleNamespace(
+        payload_schema={name: object() for name in index_map}
+    )
+    ensure_collection(idempotent_client, collection_name="posts_v2")
+    idempotent_client.create_collection.assert_not_called()
+    idempotent_client.create_payload_index.assert_not_called()
+
+    # Local QdrantClient(":memory:") accepts repeated ensure_collection calls cleanly
+    mem_client = QdrantClient(":memory:")
+    ensure_collection(mem_client)
+    ensure_collection(mem_client)
+
+
+def test_ingest_export_populates_v2_defaults_and_preserves_annotations_on_update() -> None:
+    import asyncio
+
+    def _fake_embed(texts: list[str]) -> tuple[list[list[float]], list[models.SparseVector]]:
+        dense = [[0.1] * DENSE_VECTOR_SIZE for _ in texts]
+        sparse = [models.SparseVector(indices=[1, 2], values=[1.0, 0.5]) for _ in texts]
+        return dense, sparse
+
+    qdrant = QdrantClient(":memory:")
+    initial_rows = [
+        {
+            "post_urn": "urn:li:activity:9001",
+            "post_text": "Original hybrid RAG post",
+            "author_name": "Alice",
+        },
+        {
+            "post_urn": "urn:li:activity:9002",
+            "post_text": "Document post with explicit type",
+            "author_name": "Bob",
+            "content_type": "Document",
+        },
+        {
+            "post_urn": "urn:li:article:9003",
+            "post_text": "LinkedIn article post",
+            "author_name": "Carol",
+        },
+        {
+            "post_urn": "urn:li:activity:9004",
+            "post_text": "Video walkthrough",
+            "author_name": "Dan",
+            "has_video": True,
+        },
+    ]
+
+    with (
+        patch(
+            "src.ingest.enrich_post",
+            return_value=PostEnrichment(ai_tags=["rag"], ai_summary="Initial summary."),
+        ),
+        patch("src.ingest.embed_texts", side_effect=_fake_embed),
+    ):
+        m1 = asyncio.run(
+            ingest_export(
+                raw_rows=initial_rows,
+                export_id="exp_v2_init",
+                source_blob="raw/v2_init.json",
+                qdrant_client=qdrant,
+                genai_client=MagicMock(),
+                now_ts=1_700_000_100,
+            )
+        )
+
+    assert m1.new_count == 4
+    pts1 = qdrant.retrieve(
+        collection_name=COLLECTION_NAME,
+        ids=[make_point_id(row["post_urn"]) for row in initial_rows],
+        with_payload=True,
+    )
+    by_urn_1 = {pt.payload["post_urn"]: pt.payload for pt in pts1 if pt.payload}
+
+    p1 = by_urn_1["urn:li:activity:9001"]
+    assert p1["user_tags"] == []
+    assert p1["user_notes"] == ""
+    assert p1["collections"] == []
+    assert p1["is_read"] is False
+    assert p1["is_starred"] is False
+    assert p1["annotated_at"] is None
+    assert p1["content_type"] == "post"
+
+    assert by_urn_1["urn:li:activity:9002"]["content_type"] == "document"
+    assert by_urn_1["urn:li:article:9003"]["content_type"] == "article"
+    assert by_urn_1["urn:li:activity:9004"]["content_type"] == "video"
+
+    # Simulate mutable user annotations applied via V2 PATCH on 9001, plus a legacy V1 point
+    qdrant.set_payload(
+        collection_name=COLLECTION_NAME,
+        payload={
+            "user_tags": ["evals", "must-read"],
+            "user_notes": "Compare hybrid RRF weights.",
+            "collections": ["architecture-refs"],
+            "is_read": True,
+            "is_starred": True,
+            "annotated_at": 1_700_000_500,
+        },
+        points=[make_point_id("urn:li:activity:9001")],
+    )
+    legacy_urn = "urn:li:activity:9005"
+    _upsert_point(
+        qdrant,
+        point_id=make_point_id(legacy_urn),
+        payload={
+            "post_urn": legacy_urn,
+            "post_text": "Old V1 post text",
+            "content_sha256": "legacy-sha",
+            "ingested_at": 1_650_000_000,
+        },
+    )
+
+    updated_rows = [
+        {
+            "post_urn": "urn:li:activity:9001",
+            "post_text": "Edited hybrid RAG post with new benchmarks",
+            "author_name": "Alice",
+        },
+        {
+            "post_urn": legacy_urn,
+            "post_text": "Edited V1 post text",
+            "author_name": "Eve",
+        },
+    ]
+
+    with (
+        patch(
+            "src.ingest.enrich_post",
+            return_value=PostEnrichment(ai_tags=["benchmarks"], ai_summary="Updated summary."),
+        ),
+        patch("src.ingest.embed_texts", side_effect=_fake_embed),
+    ):
+        m2 = asyncio.run(
+            ingest_export(
+                raw_rows=updated_rows,
+                export_id="exp_v2_update",
+                source_blob="raw/v2_update.json",
+                qdrant_client=qdrant,
+                genai_client=MagicMock(),
+                now_ts=1_700_000_900,
+            )
+        )
+
+    assert m2.updated_count == 2
+    pts2 = qdrant.retrieve(
+        collection_name=COLLECTION_NAME,
+        ids=[make_point_id("urn:li:activity:9001"), make_point_id(legacy_urn)],
+        with_payload=True,
+    )
+    by_urn_2 = {pt.payload["post_urn"]: pt.payload for pt in pts2 if pt.payload}
+
+    updated_9001 = by_urn_2["urn:li:activity:9001"]
+    assert updated_9001["post_text"] == "Edited hybrid RAG post with new benchmarks"
+    assert updated_9001["ai_tags"] == ["benchmarks"]
+    assert updated_9001["ai_summary"] == "Updated summary."
+    assert updated_9001["ingested_at"] == 1_700_000_100
+    assert updated_9001["updated_at"] == 1_700_000_900
+    assert updated_9001["user_tags"] == ["evals", "must-read"]
+    assert updated_9001["user_notes"] == "Compare hybrid RRF weights."
+    assert updated_9001["collections"] == ["architecture-refs"]
+    assert updated_9001["is_read"] is True
+    assert updated_9001["is_starred"] is True
+    assert updated_9001["annotated_at"] == 1_700_000_500
+
+    updated_legacy = by_urn_2[legacy_urn]
+    assert updated_legacy["ingested_at"] == 1_650_000_000
+    assert updated_legacy["user_tags"] == []
+    assert updated_legacy["user_notes"] == ""
+    assert updated_legacy["collections"] == []
+    assert updated_legacy["is_read"] is False
+    assert updated_legacy["is_starred"] is False
+    assert updated_legacy["annotated_at"] is None
+    assert updated_legacy["content_type"] == "post"
