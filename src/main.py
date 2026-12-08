@@ -17,6 +17,11 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from src.analytics import (
+    SnapshotNotFoundError,
+    compact_snapshot,
+    get_library_analytics_summary,
+)
 from src.annotations import PostNotFoundError, update_post_annotations
 from src.config import Settings
 from src.db import (
@@ -36,8 +41,10 @@ from src.mcp_server import mcp
 from src.rag import SearchResult, synthesize_answer, to_search_result
 from src.schemas import (
     AnnotationUpdateRequest,
+    CompactSnapshotResponse,
     FacetsResponse,
     IngestionManifest,
+    LibraryAnalyticsResponse,
     PostAnnotationsResponse,
 )
 from src.storage import get_export_storage
@@ -394,6 +401,32 @@ def facets_endpoint(
         posted_after=posted_after,
         posted_before=posted_before,
     )
+
+
+@app.post(
+    "/v1/admin/compact-snapshot",
+    response_model=CompactSnapshotResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+async def compact_snapshot_endpoint() -> CompactSnapshotResponse:
+    """Scroll Qdrant payloads, build posts.parquet, and upload it atomically to storage."""
+    qdrant = get_qdrant_client()
+    storage = get_export_storage()
+    return await asyncio.to_thread(compact_snapshot, client=qdrant, storage=storage)
+
+
+@app.get(
+    "/v1/analytics",
+    response_model=LibraryAnalyticsResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+async def analytics_endpoint() -> LibraryAnalyticsResponse:
+    """Query the compacted Parquet snapshot via embedded DuckDB for bounded SQL rollups."""
+    storage = get_export_storage()
+    try:
+        return await asyncio.to_thread(get_library_analytics_summary, storage=storage)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post(

@@ -1,6 +1,6 @@
 # V2 Design: Richer Filtering, User Annotations & Embedded Analytics
 
-- **Status:** Draft / Active
+- **Status:** Complete (Goldfish 1–4 implemented)
 - **Target Repo:** `linkedin-saved-rag` (`danizysman/linkedin-rag-posts`)
 - **Scope:** Single-user personal knowledge base (non-multi-tenant)
 
@@ -142,5 +142,5 @@ To keep DuckDB analytics fast (under 150 ms) without scanning thousands of small
   - [x] Add unit tests for tag normalization, set arithmetic, length validation, and 404 handling.
 - [x] **Goldfish 3 — Facets & Extended Hybrid Filters:**
   - [x] Implement `GET /v1/facets`, `group_by_author`, and new filter predicates across the database, REST API, and MCP layers + unit tests.
-- **Goldfish 4 — DuckDB Analytics & Parquet Compaction:**
-  - Add `duckdb` dependency, implement Parquet snapshot compaction and `GET /v1/analytics` + MCP `get_library_analytics` + unit tests.
+- [x] **Goldfish 4 — DuckDB Analytics & Parquet Compaction:**
+  - [x] Add `duckdb` dependency, implement Parquet snapshot compaction and `GET /v1/analytics` + MCP `get_library_analytics` + unit tests.

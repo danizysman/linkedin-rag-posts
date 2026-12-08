@@ -19,6 +19,7 @@ from src.schemas.annotations import AnnotationEvent
 from src.schemas.exports import FailedRowRecord, IngestionManifest
 
 ANNOTATION_EVENTS_BLOB = "annotations/events.jsonl"
+SNAPSHOT_BLOB = "snapshots/posts.parquet"
 _SAFE_STORAGE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -52,6 +53,12 @@ class ExportStorage(Protocol):
 
     def append_annotation_event(self, event: AnnotationEvent) -> str:
         """Append a JSONL annotation audit event and return the artifact URI or path."""
+
+    def write_snapshot(self, parquet_bytes: bytes) -> str:
+        """Persist compacted Parquet snapshot bytes and return the artifact URI or path."""
+
+    def read_snapshot(self) -> bytes | None:
+        """Load compacted Parquet snapshot bytes, returning None if absent."""
 
 
 class GCSExportStorage:
@@ -148,6 +155,20 @@ class GCSExportStorage:
                     raise
         raise RuntimeError("Failed to append annotation audit event after retries")
 
+    def write_snapshot(self, parquet_bytes: bytes) -> str:
+        """Upload Parquet snapshot bytes atomically to gs://{bucket}/snapshots/posts.parquet."""
+        blob = self._bucket().blob(SNAPSHOT_BLOB)
+        blob.upload_from_string(parquet_bytes, content_type="application/vnd.apache.parquet")
+        return f"gs://{self._bucket_name}/{SNAPSHOT_BLOB}"
+
+    def read_snapshot(self) -> bytes | None:
+        """Download snapshots/posts.parquet bytes from GCS, or None if missing."""
+        blob = self._bucket().blob(SNAPSHOT_BLOB)
+        try:
+            return blob.download_as_bytes()
+        except NotFound:
+            return None
+
 
 class LocalExportStorage:
     """Atomic local filesystem ExportStorage for development and offline testing."""
@@ -226,6 +247,18 @@ class LocalExportStorage:
                 fh.flush()
                 os.fsync(fh.fileno())
         return str(target)
+
+    def write_snapshot(self, parquet_bytes: bytes) -> str:
+        """Atomically write Parquet snapshot bytes to {root}/snapshots/posts.parquet."""
+        return self._atomic_write(SNAPSHOT_BLOB, parquet_bytes)
+
+    def read_snapshot(self) -> bytes | None:
+        """Read {root}/snapshots/posts.parquet bytes, or None if missing."""
+        target = self._root_dir / SNAPSHOT_BLOB
+        try:
+            return target.read_bytes()
+        except FileNotFoundError:
+            return None
 
 
 def get_export_storage(settings: Settings | None = None) -> ExportStorage:

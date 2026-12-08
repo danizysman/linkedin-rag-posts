@@ -318,6 +318,7 @@ def test_mcp_streamable_http_tools_list_and_calls(
             "ask_saved_posts",
             "annotate_post",
             "list_facets",
+            "get_library_analytics",
         }
         assert "after_date" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
         assert "user_tags" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
@@ -325,6 +326,7 @@ def test_mcp_streamable_http_tools_list_and_calls(
         assert "post_urn" in tool_by_name["get_saved_post"]["inputSchema"]["properties"]
         assert "post_urn" in tool_by_name["annotate_post"]["inputSchema"]["properties"]
         assert "field" in tool_by_name["list_facets"]["inputSchema"]["properties"]
+        assert "metric" in tool_by_name["get_library_analytics"]["inputSchema"]["properties"]
 
         # 1. search_saved_posts without after_date returns both posts
         search_all_resp = client.post(
@@ -512,7 +514,7 @@ def test_repeated_testclient_lifespan_contexts_do_not_conflict(
             )
             assert list_resp.status_code == 200
             tools = _parse_jsonrpc_response(list_resp)["result"]["tools"]
-            assert len(tools) == 5
+            assert len(tools) == 6
 
 
 def test_get_point_by_urn_handles_blank_missing_and_present(tmp_path: Path) -> None:

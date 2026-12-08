@@ -7,6 +7,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from src.analytics import SnapshotNotFoundError, query_library_analytics
 from src.annotations import PostNotFoundError, update_post_annotations
 from src.db import (
     DateField,
@@ -18,7 +19,7 @@ from src.db import (
     search_posts,
 )
 from src.rag import synthesize_answer, to_search_result
-from src.schemas import AnnotationUpdateRequest, FacetField
+from src.schemas import AnalyticsMetric, AnnotationUpdateRequest, FacetField
 from src.storage import get_export_storage
 
 mcp = MCPServer("linkedin-saved-rag")
@@ -222,6 +223,23 @@ def annotate_post(
     except PostNotFoundError:
         return {"error": "not_found", "post_urn": post_urn.strip()}
     return result.model_dump()
+
+
+@mcp.tool()
+def get_library_analytics(
+    metric: AnalyticsMetric = "overview",
+) -> dict[str, Any]:
+    """Run a bounded read-only DuckDB rollup over the compacted posts.parquet snapshot.
+
+    `metric` selects one of: "overview" (annotation coverage totals), "saves_by_month"
+    (monthly ingestion and original post volume), "unread_backlog" (unread vs. read counts
+    by top AI and user tags), or "top_authors" (top 25 authors by saved posts and starred ratio).
+    """
+    storage = get_export_storage()
+    try:
+        return query_library_analytics(metric, storage=storage)
+    except SnapshotNotFoundError as exc:
+        return {"error": "snapshot_not_found", "detail": str(exc)}
 
 
 def main() -> None:
