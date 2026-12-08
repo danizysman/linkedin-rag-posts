@@ -32,4 +32,7 @@ jobs:
         run: uv run --no-sync ruff format --check .
 
       - name: Run pytest
+        env:
+          GEMINI_API_KEY: test-ci-placeholder
+          GOOGLE_CLOUD_PROJECT: test-ci-project
         run: uv run --no-sync pytest -v
