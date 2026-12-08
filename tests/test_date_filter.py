@@ -24,14 +24,14 @@ def test_parse_timestamp_formats() -> None:
     assert parse_timestamp("3mo") is None
     assert parse_timestamp("1d") is None
     assert parse_timestamp("12h •") is None
-    assert parse_timestamp("Reposted from Rola Dali • 11mo •") is None
+    assert parse_timestamp("Reposted from Example Author • 11mo •") is None
     assert parse_timestamp(None) is None
 
 
 def test_build_payload_prefers_posted_date_over_relative_posted_time() -> None:
     payload = _build_payload(
         {
-            "post_urn": "urn:li:activity:7531069646452482048",
+            "post_urn": "urn:li:activity:7531069644406784000",
             "posted_date": "2026-11-24T19:02:04.222Z",
             "posted_time": "1d",
         },

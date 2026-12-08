@@ -60,7 +60,7 @@ _NON_ALNUM_RE = re.compile(r"[^0-9a-z]+")
 def normalize_author_name(value: str | None) -> str:
     """Fold accents, lowercase, and collapse emojis/punctuation so names match loosely.
 
-    "Patti Ordóñez" -> "patti ordonez"; "Carmen Gerea 🇨🇱 🇷🇴 🇨🇦" -> "carmen gerea".
+    "María Ordóñez" -> "maria ordonez"; "Elena Gomez 🇨🇱 🇷🇴 🇨🇦" -> "elena gomez".
     """
     if not value:
         return ""

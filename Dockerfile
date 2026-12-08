@@ -17,8 +17,11 @@ FROM python:3.11-slim-bookworm AS runtime
 
 WORKDIR /app
 
-COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app/.cache/fastembed /app/.cache/fastembed
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
+COPY --from=builder --chown=appuser:appuser /app/.cache/fastembed /app/.cache/fastembed
+COPY --chown=appuser:appuser src ./src
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
@@ -27,9 +30,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     HF_HUB_DISABLE_TELEMETRY=1 \
     PORT=8080
 
-RUN /app/.venv/bin/python -c 'from fastembed import SparseTextEmbedding, TextEmbedding; TextEmbedding(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"); SparseTextEmbedding(model_name="Qdrant/bm25")'
+USER appuser
 
-COPY src ./src
+RUN /app/.venv/bin/python -c 'from fastembed import SparseTextEmbedding, TextEmbedding; TextEmbedding(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"); SparseTextEmbedding(model_name="Qdrant/bm25")'
 
 EXPOSE 8080
 

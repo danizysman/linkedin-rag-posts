@@ -25,12 +25,12 @@ from src.ingest import _build_embedding_text, _build_payload, ingest_export
 from src.mcp_server import search_saved_posts
 from src.rag import to_search_result
 
-RAUCH_LATEST = "urn:li:activity:7535493266662727680"  # 2026-12-06T23:59:57Z
-RAUCH_MIDDLE = "urn:li:activity:7534362206851936256"  # 2026-12-03T21:05:31Z
-RAUCH_OLDEST = "urn:li:activity:7533579385925394432"  # 2026-12-01T17:14:52Z
-PATTI_SHARE = "urn:li:share:7534728603473793024"  # 2026-12-04T21:21:27Z
-PATTI_ACTIVITY = "urn:li:activity:7518991387002974208"  # 2026-10-22T11:07:22Z
-CARMEN_LATEST = "urn:li:activity:7535480137048289280"  # 2026-12-06T23:07:47Z
+AUTHOR_A_LATEST = "urn:li:activity:7535493265391616000"  # 2026-12-06T23:59:57Z
+AUTHOR_A_MIDDLE = "urn:li:activity:7534362205274112000"  # 2026-12-03T21:05:31Z
+AUTHOR_A_OLDEST = "urn:li:activity:7533579386322944000"  # 2026-12-01T17:14:52Z
+AUTHOR_B_SHARE = "urn:li:share:7534728603287552000"  # 2026-12-04T21:21:27Z
+AUTHOR_B_ACTIVITY = "urn:li:activity:7518991386607616000"  # 2026-10-22T11:07:22Z
+AUTHOR_C_LATEST = "urn:li:activity:7535480137269248000"  # 2026-12-06T23:07:47Z
 UNDATED_ARTICLE = "urn:li:article:1234567890"
 
 
@@ -61,36 +61,40 @@ def _fake_embed(texts: list[str]) -> tuple[list[list[float]], list[models.Sparse
 def _rows() -> list[dict]:
     return [
         {
-            "post_urn": RAUCH_MIDDLE,
+            "post_urn": AUTHOR_A_MIDDLE,
             "post_text": "Post-quantum field guide",
-            "author_name": "Guillermo Rauch",
+            "author_name": "Alex Mercer",
         },
         {
-            "post_urn": RAUCH_LATEST,
+            "post_urn": AUTHOR_A_LATEST,
             "post_text": "Local vs remote agents",
-            "author_name": "Guillermo Rauch",
+            "author_name": "Alex Mercer",
         },
         {
-            "post_urn": RAUCH_OLDEST,
+            "post_urn": AUTHOR_A_OLDEST,
             "post_text": "Gemini on AI Gateway",
-            "author_name": "Guillermo Rauch",
+            "author_name": "Alex Mercer",
         },
-        {"post_urn": PATTI_ACTIVITY, "post_text": "Biology and AI", "author_name": "Patti Ordóñez"},
         {
-            "post_urn": PATTI_SHARE,
+            "post_urn": AUTHOR_B_ACTIVITY,
+            "post_text": "Biology and AI",
+            "author_name": "María Ordóñez",
+        },
+        {
+            "post_urn": AUTHOR_B_SHARE,
             "post_text": "",
-            "post_image_alt": "View Odest Chadwicke Jenkins' profile",
-            "author_name": "Patti Ordóñez",
+            "post_image_alt": "View Example Researcher's profile",
+            "author_name": "María Ordóñez",
         },
         {
-            "post_urn": CARMEN_LATEST,
-            "post_text": "Shigehiko Toyama book",
-            "author_name": "Carmen Gerea 🇨🇱 🇷🇴 🇨🇦",
+            "post_urn": AUTHOR_C_LATEST,
+            "post_text": "Systems thinking book",
+            "author_name": "Elena Gomez 🇨🇱 🇷🇴 🇨🇦",
         },
         {
             "post_urn": UNDATED_ARTICLE,
             "post_text": "Undated article",
-            "author_name": "Guillermo Rauch",
+            "author_name": "Alex Mercer",
         },
         {
             "post_urn": "urn:li:activity:1",
@@ -135,12 +139,12 @@ def fake_models():
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("Patti Ordóñez", "patti ordonez"),
-        ("Patti Ordoñez", "patti ordonez"),
-        ("PATTI ordonez", "patti ordonez"),
-        ("Carmen Gerea 🇨🇱 🇷🇴 🇨🇦", "carmen gerea"),
-        ("Iair Linker 🇨🇱 ✡️", "iair linker"),
-        ("Selin Neseliler, PhD", "selin neseliler phd"),
+        ("María Ordóñez", "maria ordonez"),
+        ("Maria Ordoñez", "maria ordonez"),
+        ("MARIA ordonez", "maria ordonez"),
+        ("Elena Gomez 🇨🇱 🇷🇴 🇨🇦", "elena gomez"),
+        ("Jordan Lee 🇨🇱 ✡️", "jordan lee"),
+        ("Dr. Samira Patel, PhD", "dr samira patel phd"),
         ("Patrick O'Neill", "patrick o neill"),
         ("", ""),
         (None, ""),
@@ -151,10 +155,10 @@ def test_normalize_author_name(raw: str | None, expected: str) -> None:
 
 
 def test_extract_urn_timestamp() -> None:
-    assert extract_urn_timestamp(RAUCH_LATEST) == 1_796_601_597
-    assert extract_urn_timestamp(f"  {CARMEN_LATEST} ") == 1_796_598_467
-    assert extract_urn_timestamp(PATTI_SHARE) == 1_796_419_287
-    assert extract_urn_timestamp("urn:li:ugcPost:7535493266662727680") == 1_796_601_597
+    assert extract_urn_timestamp(AUTHOR_A_LATEST) == 1_796_601_597
+    assert extract_urn_timestamp(f"  {AUTHOR_C_LATEST} ") == 1_796_598_467
+    assert extract_urn_timestamp(AUTHOR_B_SHARE) == 1_796_419_287
+    assert extract_urn_timestamp("urn:li:ugcPost:7535493265391616000") == 1_796_601_597
     assert extract_urn_timestamp(UNDATED_ARTICLE) is None
     assert extract_urn_timestamp("urn:li:activity:42") is None  # implausible (1970)
     assert extract_urn_timestamp("urn:li:activity:abc") is None
@@ -162,28 +166,28 @@ def test_extract_urn_timestamp() -> None:
 
 
 def test_build_filter_matches_exact_or_normalized_author() -> None:
-    qfilter = build_filter(author_name=" Patti Ordoñez ", after_ts=1, date_field="ingested_at")
+    qfilter = build_filter(author_name=" Maria Ordoñez ", after_ts=1, date_field="ingested_at")
     assert qfilter is not None
     author_filter, range_cond = qfilter.must
     assert isinstance(author_filter, models.Filter)
     keys = {cond.key: cond.match for cond in author_filter.should}
-    assert keys["author_name"] == models.MatchValue(value="Patti Ordoñez")
-    assert keys["author_name_norm"] == models.MatchText(text="patti ordonez")
+    assert keys["author_name"] == models.MatchValue(value="Maria Ordoñez")
+    assert keys["author_name_norm"] == models.MatchText(text="maria ordonez")
     assert range_cond.key == "ingested_at"
 
 
 def test_build_payload_adds_norm_and_urn_fallback_without_overriding_posted_date() -> None:
     payload = _build_payload(
-        {"post_urn": PATTI_SHARE, "author_name": "Patti Ordóñez", "posted_time": "3mo"},
+        {"post_urn": AUTHOR_B_SHARE, "author_name": "María Ordóñez", "posted_time": "3mo"},
         ai_tags=[],
         ai_summary="",
     )
-    assert payload["author_name_norm"] == "patti ordonez"
+    assert payload["author_name_norm"] == "maria ordonez"
     assert payload["posted_ts"] == 1_796_419_287
     assert payload["saved_ts"] is None
 
     explicit = _build_payload(
-        {"post_urn": RAUCH_LATEST, "posted_date": "2026-01-15T12:30:00Z"},
+        {"post_urn": AUTHOR_A_LATEST, "posted_date": "2026-01-15T12:30:00Z"},
         ai_tags=[],
         ai_summary="",
     )
@@ -192,11 +196,11 @@ def test_build_payload_adds_norm_and_urn_fallback_without_overriding_posted_date
 
 def test_embedding_text_includes_author_except_unknown() -> None:
     text = _build_embedding_text(
-        {"author_name": "Carmen Gerea 🇨🇱 🇷🇴 🇨🇦", "post_text": "Body"},
+        {"author_name": "Elena Gomez 🇨🇱 🇷🇴 🇨🇦", "post_text": "Body"},
         ai_tags=["books"],
         ai_summary="Sum.",
     )
-    assert text == "Author: Carmen Gerea 🇨🇱 🇷🇴 🇨🇦\n\nBody\n\nSummary: Sum.\n\nTags: books"
+    assert text == "Author: Elena Gomez 🇨🇱 🇷🇴 🇨🇦\n\nBody\n\nSummary: Sum.\n\nTags: books"
     unknown = _build_embedding_text(
         {"author_name": "Unknown Author", "post_text": "Body"}, ai_tags=[], ai_summary=""
     )
@@ -204,38 +208,38 @@ def test_embedding_text_includes_author_except_unknown() -> None:
 
 
 @pytest.mark.parametrize(
-    "query", ["Patti Ordonez", "Patti Ordoñez", "patti ordóñez", "Ordonez Patti"]
+    "query", ["Maria Ordonez", "María Ordoñez", "maria ordóñez", "Ordonez Maria"]
 )
-def test_fuzzy_author_finds_both_patti_posts(seeded_qdrant, query: str) -> None:
+def test_fuzzy_author_finds_both_author_b_posts(seeded_qdrant, query: str) -> None:
     points = search_posts(seeded_qdrant, author_name=query, limit=10)
     urns = [pt.payload["post_urn"] for pt in points]
-    assert urns == [PATTI_SHARE, PATTI_ACTIVITY]  # newest first, Luciano Ordoñez excluded
+    assert urns == [AUTHOR_B_SHARE, AUTHOR_B_ACTIVITY]  # newest first, Luciano Ordoñez excluded
 
 
 def test_fuzzy_author_ignores_flags_and_case(seeded_qdrant) -> None:
-    points = search_posts(seeded_qdrant, author_name="Carmen gerea", limit=5)
-    assert [pt.payload["post_urn"] for pt in points] == [CARMEN_LATEST]
+    points = search_posts(seeded_qdrant, author_name="Elena gomez", limit=5)
+    assert [pt.payload["post_urn"] for pt in points] == [AUTHOR_C_LATEST]
 
 
 def test_exact_author_still_matches_legacy_points_without_norm(seeded_qdrant) -> None:
     seeded_qdrant.delete_payload(
         collection_name=COLLECTION_NAME,
         keys=["author_name_norm"],
-        points=[make_point_id(CARMEN_LATEST)],
+        points=[make_point_id(AUTHOR_C_LATEST)],
     )
-    exact = search_posts(seeded_qdrant, author_name="Carmen Gerea 🇨🇱 🇷🇴 🇨🇦", limit=5)
-    assert [pt.payload["post_urn"] for pt in exact] == [CARMEN_LATEST]
+    exact = search_posts(seeded_qdrant, author_name="Elena Gomez 🇨🇱 🇷🇴 🇨🇦", limit=5)
+    assert [pt.payload["post_urn"] for pt in exact] == [AUTHOR_C_LATEST]
 
 
 def test_browse_latest_post_by_author_with_undated_last(seeded_qdrant) -> None:
-    latest = search_posts(seeded_qdrant, author_name="guillermo rauch", limit=1)
-    assert [pt.payload["post_urn"] for pt in latest] == [RAUCH_LATEST]
+    latest = search_posts(seeded_qdrant, author_name="alex mercer", limit=1)
+    assert [pt.payload["post_urn"] for pt in latest] == [AUTHOR_A_LATEST]
 
-    everything = search_posts(seeded_qdrant, query="   ", author_name="Rauch", limit=10)
+    everything = search_posts(seeded_qdrant, query="   ", author_name="Mercer", limit=10)
     assert [pt.payload["post_urn"] for pt in everything] == [
-        RAUCH_LATEST,
-        RAUCH_MIDDLE,
-        RAUCH_OLDEST,
+        AUTHOR_A_LATEST,
+        AUTHOR_A_MIDDLE,
+        AUTHOR_A_OLDEST,
         UNDATED_ARTICLE,
     ]
     result = to_search_result(everything[0])
@@ -245,9 +249,13 @@ def test_browse_latest_post_by_author_with_undated_last(seeded_qdrant) -> None:
 
 def test_query_with_recency_sort_reorders_hybrid_hits(seeded_qdrant, fake_models) -> None:
     points = search_posts(
-        seeded_qdrant, query="agents", author_name="Guillermo Rauch", sort_by="posted_ts", limit=3
+        seeded_qdrant, query="agents", author_name="Alex Mercer", sort_by="posted_ts", limit=3
     )
-    assert [pt.payload["post_urn"] for pt in points] == [RAUCH_LATEST, RAUCH_MIDDLE, RAUCH_OLDEST]
+    assert [pt.payload["post_urn"] for pt in points] == [
+        AUTHOR_A_LATEST,
+        AUTHOR_A_MIDDLE,
+        AUTHOR_A_OLDEST,
+    ]
 
 
 def test_ingested_at_date_field_filter(seeded_qdrant) -> None:
@@ -263,8 +271,8 @@ def test_search_posts_rejects_unknown_sort(seeded_qdrant) -> None:
 
 def test_mcp_search_without_query_returns_latest(seeded_qdrant) -> None:
     with patch("src.mcp_server.get_qdrant_client", return_value=seeded_qdrant):
-        results = search_saved_posts(author_name="Guillermo Rauch", limit=1)
-    assert results[0]["post_urn"] == RAUCH_LATEST
+        results = search_saved_posts(author_name="Alex Mercer", limit=1)
+    assert results[0]["post_urn"] == AUTHOR_A_LATEST
     assert results[0]["posted_ts"] == 1_796_601_597
     assert results[0]["ingested_at"] == 1_796_600_000
 
@@ -292,8 +300,8 @@ def _seed_legacy_points(qdrant: QdrantClient) -> None:
                 },
             )
             for urn, author, text, posted_ts in [
-                (PATTI_ACTIVITY, "Patti Ordóñez", "Biology and AI", None),
-                (RAUCH_LATEST, "Guillermo Rauch", "Agents", 1_796_601_597),
+                (AUTHOR_B_ACTIVITY, "María Ordóñez", "Biology and AI", None),
+                (AUTHOR_A_LATEST, "Alex Mercer", "Agents", 1_796_601_597),
                 (UNDATED_ARTICLE, "Unknown Author", "Article", None),
             ]
         ],
@@ -301,11 +309,13 @@ def _seed_legacy_points(qdrant: QdrantClient) -> None:
 
 
 def test_compute_payload_updates_is_idempotent() -> None:
-    updates = compute_payload_updates({"post_urn": PATTI_ACTIVITY, "author_name": "Patti Ordóñez"})
-    assert updates == {"author_name_norm": "patti ordonez", "posted_ts": 1_792_667_242}
+    updates = compute_payload_updates(
+        {"post_urn": AUTHOR_B_ACTIVITY, "author_name": "María Ordóñez"}
+    )
+    assert updates == {"author_name_norm": "maria ordonez", "posted_ts": 1_792_667_242}
     assert (
         compute_payload_updates(
-            {"post_urn": PATTI_ACTIVITY, "author_name": "Patti Ordóñez", **updates}
+            {"post_urn": AUTHOR_B_ACTIVITY, "author_name": "María Ordóñez", **updates}
         )
         == {}
     )
@@ -318,7 +328,7 @@ def test_backfill_dry_run_writes_nothing() -> None:
     assert stats["scanned"] == 3
     assert stats["author_name_norm"] == 3
     assert stats["posted_ts_from_urn"] == 1
-    assert "author_name_norm" not in get_point_by_urn(qdrant, PATTI_ACTIVITY)
+    assert "author_name_norm" not in get_point_by_urn(qdrant, AUTHOR_B_ACTIVITY)
 
 
 def test_backfill_payload_only() -> None:
@@ -328,10 +338,10 @@ def test_backfill_payload_only() -> None:
         stats = backfill(qdrant, reembed=False, batch_size=2)
     mock_embed.assert_not_called()
     assert stats["payload_updated"] == 3
-    patti = get_point_by_urn(qdrant, PATTI_ACTIVITY)
-    assert patti["author_name_norm"] == "patti ordonez"
-    assert patti["posted_ts"] == 1_792_667_242
-    assert patti["ai_summary"] == "Legacy summary."
+    author_b = get_point_by_urn(qdrant, AUTHOR_B_ACTIVITY)
+    assert author_b["author_name_norm"] == "maria ordonez"
+    assert author_b["posted_ts"] == 1_792_667_242
+    assert author_b["ai_summary"] == "Legacy summary."
     assert backfill(qdrant)["payload_updated"] == 0  # idempotent
 
 
@@ -343,16 +353,16 @@ def test_backfill_reembed_reuses_enrichment_and_preserves_metadata() -> None:
     assert stats["reembedded"] == 3
     texts = [t for call in mock_embed.call_args_list for t in call.args[0]]
     assert (
-        "Author: Patti Ordóñez\n\nBiology and AI\n\nSummary: Legacy summary.\n\nTags: legacy-tag"
+        "Author: María Ordóñez\n\nBiology and AI\n\nSummary: Legacy summary.\n\nTags: legacy-tag"
         in texts
     )
     assert "Article\n\nSummary: Legacy summary.\n\nTags: legacy-tag" in texts
 
-    patti = get_point_by_urn(qdrant, PATTI_ACTIVITY)
-    assert patti["author_name_norm"] == "patti ordonez"
-    assert patti["posted_ts"] == 1_792_667_242
-    assert patti["content_sha256"] == "abc"
-    assert patti["ingested_at"] == 1_700_000_000
-    assert [pt.payload["post_urn"] for pt in search_posts(qdrant, author_name="patti ordonez")] == [
-        PATTI_ACTIVITY
+    author_b = get_point_by_urn(qdrant, AUTHOR_B_ACTIVITY)
+    assert author_b["author_name_norm"] == "maria ordonez"
+    assert author_b["posted_ts"] == 1_792_667_242
+    assert author_b["content_sha256"] == "abc"
+    assert author_b["ingested_at"] == 1_700_000_000
+    assert [pt.payload["post_urn"] for pt in search_posts(qdrant, author_name="maria ordonez")] == [
+        AUTHOR_B_ACTIVITY
     ]

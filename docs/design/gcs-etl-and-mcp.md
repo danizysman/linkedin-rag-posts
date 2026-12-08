@@ -141,7 +141,7 @@ Reuse and extend `src/mcp_server.py` (`MCPServer("linkedin-saved-rag")`) so `std
 1. **Manifest Updates (`manifest.json`):**
    - Add `"optional_host_permissions": ["https://*/*", "http://localhost/*"]` so the user-configured Cloud Run or local API URL can be authorized via `chrome.permissions.request` on save. No `background` service worker, `notifications`, `unlimitedStorage`, or GCS host permissions are needed.
 2. **Popup Configuration & Direct Upload (`popup.html` / `popup.js`):**
-   - Add an inline **Cloud Sync Settings** section (or collapsible panel) in the Export tab storing `apiBaseUrl` (e.g., `https://linkedin-rag-xyz.run.app`) and `ragApiKey` (`RAG_API_KEY`) in `chrome.storage.local`, plus a **Test Connection** button calling `GET ${apiBaseUrl}/v1/auth/check` with `Authorization: Bearer ${ragApiKey}`.
+   - Add an inline **Cloud Sync Settings** section (or collapsible panel) in the Export tab storing `apiBaseUrl` (e.g., `https://<your-service>.run.app`) and `ragApiKey` (`RAG_API_KEY`) in `chrome.storage.local`, plus a **Test Connection** button calling `GET ${apiBaseUrl}/v1/auth/check` with `Authorization: Bearer ${ragApiKey}`.
    - Add an **Upload to RAG** button next to **Download JSON** in `exportPanel`. On click:
      1. Read `exportedPosts` from `chrome.storage.local`.
      2. Split into chunks if serialized JSON exceeds 10 MiB (ensuring each `POST` stays well under the 15 MiB server limit).

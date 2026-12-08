@@ -30,6 +30,13 @@ def _resolve_after_ts(after_ts: int | None, after_date: str | None) -> int | Non
     return after_ts
 
 
+def _validate_positive_bound(value: int, name: str, max_value: int) -> int:
+    """Ensure integer tool bounds stay within [1, max_value]."""
+    if value < 1 or value > max_value:
+        raise ValueError(f"{name} must be between 1 and {max_value}, got {value}.")
+    return value
+
+
 @mcp.tool()
 def search_saved_posts(
     q: str | None = None,
@@ -50,11 +57,12 @@ def search_saved_posts(
     BM25 RRF) or a timestamp field ("posted_ts", "saved_ts", "ingested_at") to order
     results newest-first.
     """
+    bounded_limit = _validate_positive_bound(limit, "limit", 50)
     client = get_qdrant_client()
     points = search_posts(
         client=client,
         query=q,
-        limit=limit,
+        limit=bounded_limit,
         author_name=author_name,
         ai_tags=ai_tags,
         after_ts=_resolve_after_ts(after_ts, after_date),
@@ -92,11 +100,12 @@ def ask_saved_posts(
 
     Supports the same author, tag, date-range, and sort options as search_saved_posts.
     """
+    bounded_top_k = _validate_positive_bound(top_k, "top_k", 20)
     client = get_qdrant_client()
     points = search_posts(
         client=client,
         query=query,
-        limit=top_k,
+        limit=bounded_top_k,
         author_name=author_name,
         ai_tags=ai_tags,
         after_ts=_resolve_after_ts(after_ts, after_date),

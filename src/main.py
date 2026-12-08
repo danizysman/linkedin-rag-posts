@@ -13,7 +13,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
@@ -35,6 +35,7 @@ from src.schemas import IngestionManifest
 from src.storage import get_export_storage
 
 MAX_EXPORT_BYTES = 15 * 1024 * 1024
+MAX_EXPORT_ROWS = 5000
 EXPORT_ID_RE = re.compile(r"exp_[a-z0-9]+")
 
 
@@ -49,7 +50,7 @@ class SearchResponse(BaseModel):
 
 
 class AskRequest(BaseModel):
-    query: str = Field(..., min_length=1)
+    query: str = Field(..., min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=20)
     author_name: str | None = None
     ai_tags: list[str] | None = None
@@ -57,6 +58,13 @@ class AskRequest(BaseModel):
     before_ts: int | None = None
     date_field: DateField = "posted_ts"
     sort_by: SortField = "relevance"
+
+    @field_validator("query")
+    @classmethod
+    def _reject_blank_query(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("query must not be blank.")
+        return value
 
 
 class AskResponse(BaseModel):
@@ -188,6 +196,40 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+async def _read_bounded_upload(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an uploaded file in chunks, failing with 413 if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while chunk := await upload.read(chunk_size):
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload exceeds maximum allowed size of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_export_json_array(raw_bytes: bytes) -> list[object]:
+    """Decode UTF-8 JSON bytes and validate that the root value is a bounded list."""
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=400, detail="Expected a JSON array of posts.")
+
+    if len(data) > MAX_EXPORT_ROWS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Export batch exceeds maximum allowed count of {MAX_EXPORT_ROWS} posts.",
+        )
+    return data
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Healthcheck endpoint for local and Cloud Run probes."""
@@ -214,23 +256,19 @@ async def create_export_endpoint(request: Request) -> IngestionManifest:
     content_length_hdr = request.headers.get("content-length")
     if content_length_hdr is not None:
         try:
-            if int(content_length_hdr) > MAX_EXPORT_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Payload exceeds maximum allowed size of {MAX_EXPORT_BYTES} bytes.",
-                )
-        except ValueError:
-            pass
+            content_length = int(content_length_hdr)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if content_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if content_length > MAX_EXPORT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Payload exceeds maximum allowed size of {MAX_EXPORT_BYTES} bytes.",
+            )
 
     raw_bytes = await _read_bounded_body(request, MAX_EXPORT_BYTES)
-
-    try:
-        data = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
-
-    if not isinstance(data, list):
-        raise HTTPException(status_code=400, detail="Expected a JSON array of posts.")
+    data = _parse_export_json_array(raw_bytes)
 
     export_id = f"exp_{uuid.uuid4().hex}"
     cfg = Settings()
@@ -271,14 +309,8 @@ async def get_export_manifest_endpoint(export_id: str) -> IngestionManifest:
 )
 async def ingest_endpoint(file: Annotated[UploadFile, File(...)]) -> IngestResponse:
     """Ingest an uploaded LinkedIn Saved Post Hero JSON export."""
-    raw = await file.read()
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid JSON file: {exc}") from exc
-
-    if not isinstance(data, list):
-        raise HTTPException(status_code=400, detail="Expected a JSON array of posts.")
+    raw = await _read_bounded_upload(file, MAX_EXPORT_BYTES)
+    data = _parse_export_json_array(raw)
 
     result = ingest_records(data)
     return IngestResponse(**result)
@@ -290,7 +322,7 @@ async def ingest_endpoint(file: Annotated[UploadFile, File(...)]) -> IngestRespo
     dependencies=[Depends(require_bearer_auth)],
 )
 def search_endpoint(
-    q: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=2000)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
     author_name: Annotated[str | None, Query()] = None,
     ai_tags: Annotated[list[str] | None, Query()] = None,
