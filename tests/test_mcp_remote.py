@@ -316,9 +316,11 @@ def test_mcp_streamable_http_tools_list_and_calls(
             "search_saved_posts",
             "get_saved_post",
             "ask_saved_posts",
+            "annotate_post",
         }
         assert "after_date" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
         assert "post_urn" in tool_by_name["get_saved_post"]["inputSchema"]["properties"]
+        assert "post_urn" in tool_by_name["annotate_post"]["inputSchema"]["properties"]
 
         # 1. search_saved_posts without after_date returns both posts
         search_all_resp = client.post(
@@ -482,7 +484,7 @@ def test_repeated_testclient_lifespan_contexts_do_not_conflict(
             )
             assert list_resp.status_code == 200
             tools = _parse_jsonrpc_response(list_resp)["result"]["tools"]
-            assert len(tools) == 3
+            assert len(tools) == 4
 
 
 def test_get_point_by_urn_handles_blank_missing_and_present(tmp_path: Path) -> None:

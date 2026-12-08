@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from src.annotations import PostNotFoundError, update_post_annotations
 from src.config import Settings
 from src.db import (
     DateField,
@@ -31,7 +32,7 @@ from src.enrich import get_genai_client
 from src.ingest import ingest_export, ingest_records
 from src.mcp_server import mcp
 from src.rag import SearchResult, synthesize_answer, to_search_result
-from src.schemas import IngestionManifest
+from src.schemas import AnnotationUpdateRequest, IngestionManifest, PostAnnotationsResponse
 from src.storage import get_export_storage
 
 MAX_EXPORT_BYTES = 15 * 1024 * 1024
@@ -300,6 +301,32 @@ async def get_export_manifest_endpoint(export_id: str) -> IngestionManifest:
     if manifest is None:
         raise HTTPException(status_code=404, detail=f"Export {export_id} not found.")
     return manifest
+
+
+@app.patch(
+    "/v1/posts/{post_urn}",
+    response_model=PostAnnotationsResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+async def update_post_annotations_endpoint(
+    post_urn: str,
+    body: AnnotationUpdateRequest,
+) -> PostAnnotationsResponse:
+    """Mutate user-owned post annotations in-place and append a GCS audit event."""
+    qdrant = get_qdrant_client()
+    storage = get_export_storage()
+    try:
+        return await asyncio.to_thread(
+            update_post_annotations,
+            post_urn,
+            body,
+            client=qdrant,
+            storage=storage,
+        )
+    except PostNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Post {post_urn} not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post(

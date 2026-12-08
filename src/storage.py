@@ -6,16 +6,19 @@ import json
 import os
 import re
 import tempfile
+import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import storage
 
 from src.config import Settings
+from src.schemas.annotations import AnnotationEvent
 from src.schemas.exports import FailedRowRecord, IngestionManifest
 
+ANNOTATION_EVENTS_BLOB = "annotations/events.jsonl"
 _SAFE_STORAGE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -46,6 +49,9 @@ class ExportStorage(Protocol):
 
     def read_manifest(self, export_id: str) -> IngestionManifest | None:
         """Load an IngestionManifest by export_id, returning None if absent."""
+
+    def append_annotation_event(self, event: AnnotationEvent) -> str:
+        """Append a JSONL annotation audit event and return the artifact URI or path."""
 
 
 class GCSExportStorage:
@@ -106,12 +112,49 @@ class GCSExportStorage:
             return None
         return IngestionManifest.model_validate_json(raw)
 
+    def append_annotation_event(self, event: AnnotationEvent) -> str:
+        """Append a JSONL audit event to gs://{bucket}/annotations/events.jsonl."""
+        line = event.model_dump_json() + "\n"
+        blob = self._bucket().blob(ANNOTATION_EVENTS_BLOB)
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            try:
+                if hasattr(blob, "reload"):
+                    blob.reload()
+                existing_bytes = blob.download_as_bytes()
+                generation = getattr(blob, "generation", None)
+                prefix = existing_bytes.decode("utf-8")
+                if prefix and not prefix.endswith("\n"):
+                    prefix += "\n"
+                updated = prefix + line
+                upload_kwargs: dict[str, Any] = {"content_type": "application/x-ndjson"}
+                if isinstance(generation, int):
+                    upload_kwargs["if_generation_match"] = generation
+                blob.upload_from_string(updated, **upload_kwargs)
+                return f"gs://{self._bucket_name}/{ANNOTATION_EVENTS_BLOB}"
+            except NotFound:
+                try:
+                    blob.upload_from_string(
+                        line,
+                        content_type="application/x-ndjson",
+                        if_generation_match=0,
+                    )
+                    return f"gs://{self._bucket_name}/{ANNOTATION_EVENTS_BLOB}"
+                except PreconditionFailed:
+                    if attempt == max_attempts - 1:
+                        raise
+            except PreconditionFailed:
+                if attempt == max_attempts - 1:
+                    raise
+        raise RuntimeError("Failed to append annotation audit event after retries")
+
 
 class LocalExportStorage:
     """Atomic local filesystem ExportStorage for development and offline testing."""
 
     def __init__(self, root_dir: Path) -> None:
         self._root_dir = Path(root_dir)
+        self._append_lock = threading.Lock()
 
     def _atomic_write(self, relative_path: str, data: bytes) -> str:
         target = self._root_dir / relative_path
@@ -171,6 +214,18 @@ class LocalExportStorage:
         except FileNotFoundError:
             return None
         return IngestionManifest.model_validate_json(raw)
+
+    def append_annotation_event(self, event: AnnotationEvent) -> str:
+        """Append a JSONL annotation audit event to {root}/annotations/events.jsonl."""
+        target = self._root_dir / ANNOTATION_EVENTS_BLOB
+        line = (event.model_dump_json() + "\n").encode("utf-8")
+        with self._append_lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("ab") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+        return str(target)
 
 
 def get_export_storage(settings: Settings | None = None) -> ExportStorage:

@@ -7,8 +7,11 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from src.annotations import PostNotFoundError, update_post_annotations
 from src.db import DateField, SortField, get_point_by_urn, get_qdrant_client, search_posts
 from src.rag import synthesize_answer, to_search_result
+from src.schemas import AnnotationUpdateRequest
+from src.storage import get_export_storage
 
 mcp = MCPServer("linkedin-saved-rag")
 
@@ -119,6 +122,41 @@ def ask_saved_posts(
         "answer": answer,
         "sources": [src.model_dump() for src in sources],
     }
+
+
+@mcp.tool()
+def annotate_post(
+    post_urn: str,
+    user_tags: list[str] | None = None,
+    add_tags: list[str] | None = None,
+    remove_tags: list[str] | None = None,
+    user_notes: str | None = None,
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+) -> dict[str, Any]:
+    """Update user-owned tags, notes, collections, or read/star flags on a saved post."""
+    update = AnnotationUpdateRequest(
+        user_tags=user_tags,
+        add_tags=add_tags,
+        remove_tags=remove_tags,
+        user_notes=user_notes,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+    )
+    client = get_qdrant_client()
+    storage = get_export_storage()
+    try:
+        result = update_post_annotations(
+            post_urn,
+            update,
+            client=client,
+            storage=storage,
+        )
+    except PostNotFoundError:
+        return {"error": "not_found", "post_urn": post_urn.strip()}
+    return result.model_dump()
 
 
 def main() -> None:
