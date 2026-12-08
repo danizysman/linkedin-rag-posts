@@ -9,6 +9,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from src.db import extract_preserved_annotations
 from src.enrich import escape_prompt_delimiters, get_genai_client
 
 RAG_MODEL = "gemini-3.8-flash"
@@ -44,6 +45,12 @@ class SearchResult(BaseModel):
     ai_summary: str = ""
     has_image: bool = False
     is_company_post: bool = False
+    content_type: str = "post"
+    user_tags: list[str] = Field(default_factory=list)
+    user_notes: str = ""
+    collections: list[str] = Field(default_factory=list)
+    is_read: bool = False
+    is_starred: bool = False
     posted_ts: int | None = None
     saved_ts: int | None = None
     ingested_at: int | None = None
@@ -53,6 +60,7 @@ def to_search_result(point: Any) -> SearchResult:
     """Convert a Qdrant ScoredPoint (or score-less scroll Record) into a SearchResult."""
     payload = point.payload or {}
     score = getattr(point, "score", None)
+    annotations = extract_preserved_annotations(payload)
     return SearchResult(
         score=float(score) if score is not None else 0.0,
         post_urn=str(payload.get("post_urn", point.id)),
@@ -63,6 +71,12 @@ def to_search_result(point: Any) -> SearchResult:
         ai_summary=payload.get("ai_summary") or "",
         has_image=bool(payload.get("has_image", False)),
         is_company_post=bool(payload.get("is_company_post", False)),
+        content_type=str(payload.get("content_type") or "post"),
+        user_tags=annotations["user_tags"],
+        user_notes=annotations["user_notes"],
+        collections=annotations["collections"],
+        is_read=annotations["is_read"],
+        is_starred=annotations["is_starred"],
         posted_ts=payload.get("posted_ts"),
         saved_ts=payload.get("saved_ts"),
         ingested_at=payload.get("ingested_at"),

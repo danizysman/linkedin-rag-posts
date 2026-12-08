@@ -16,13 +16,23 @@ from src.schemas.exports import (
     IngestionManifest,
     RawSavedPost,
 )
+from src.schemas.facets import (
+    FACET_FIELDS,
+    FacetField,
+    FacetsResponse,
+    FacetValueCount,
+)
 
 __all__ = [
+    "FACET_FIELDS",
     "MAX_ANNOTATION_ITEMS",
     "MAX_ANNOTATION_ITEM_CHARS",
     "MAX_USER_NOTES_CHARS",
     "AnnotationEvent",
     "AnnotationUpdateRequest",
+    "FacetField",
+    "FacetValueCount",
+    "FacetsResponse",
     "FailedRowRecord",
     "FailedRowSummary",
     "IngestionManifest",

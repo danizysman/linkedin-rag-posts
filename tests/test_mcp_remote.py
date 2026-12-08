@@ -317,10 +317,14 @@ def test_mcp_streamable_http_tools_list_and_calls(
             "get_saved_post",
             "ask_saved_posts",
             "annotate_post",
+            "list_facets",
         }
         assert "after_date" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
+        assert "user_tags" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
+        assert "group_by_author" in tool_by_name["search_saved_posts"]["inputSchema"]["properties"]
         assert "post_urn" in tool_by_name["get_saved_post"]["inputSchema"]["properties"]
         assert "post_urn" in tool_by_name["annotate_post"]["inputSchema"]["properties"]
+        assert "field" in tool_by_name["list_facets"]["inputSchema"]["properties"]
 
         # 1. search_saved_posts without after_date returns both posts
         search_all_resp = client.post(
@@ -443,7 +447,31 @@ def test_mcp_streamable_http_tools_list_and_calls(
         assert len(ask_payload["sources"]) == 2
         mock_genai.models.generate_content.assert_called_once()
 
-        # 6. Authenticated GET /mcp without session ID reaches MCP transport (400, not 401/307)
+        # 6. list_facets over Streamable HTTP MCP returns tags facet counts
+        facets_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_facets",
+                    "arguments": {"field": "tags", "limit": 10},
+                },
+            },
+        )
+        assert facets_resp.status_code == 200
+        facets_payload = _extract_tool_payload(facets_resp)
+        assert facets_payload["total_matching"] == 2
+        assert {item["value"] for item in facets_payload["facets"]["tags"]} == {
+            "qdrant",
+            "vectors",
+            "mcp",
+            "hybrid-search",
+        }
+
+        # 7. Authenticated GET /mcp without session ID reaches MCP transport (400, not 401/307)
         get_no_session = client.get(
             "/mcp",
             headers={
@@ -484,7 +512,7 @@ def test_repeated_testclient_lifespan_contexts_do_not_conflict(
             )
             assert list_resp.status_code == 200
             tools = _parse_jsonrpc_response(list_resp)["result"]["tools"]
-            assert len(tools) == 4
+            assert len(tools) == 5
 
 
 def test_get_point_by_urn_handles_blank_missing_and_present(tmp_path: Path) -> None:

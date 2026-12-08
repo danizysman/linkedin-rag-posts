@@ -8,7 +8,7 @@ import json
 import re
 import uuid
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -21,9 +21,11 @@ from src.annotations import PostNotFoundError, update_post_annotations
 from src.config import Settings
 from src.db import (
     DateField,
+    FilterMode,
     SortField,
     ensure_collection,
     get_dense_model,
+    get_facets,
     get_qdrant_client,
     get_sparse_model,
     search_posts,
@@ -32,7 +34,12 @@ from src.enrich import get_genai_client
 from src.ingest import ingest_export, ingest_records
 from src.mcp_server import mcp
 from src.rag import SearchResult, synthesize_answer, to_search_result
-from src.schemas import AnnotationUpdateRequest, IngestionManifest, PostAnnotationsResponse
+from src.schemas import (
+    AnnotationUpdateRequest,
+    FacetsResponse,
+    IngestionManifest,
+    PostAnnotationsResponse,
+)
 from src.storage import get_export_storage
 
 MAX_EXPORT_BYTES = 15 * 1024 * 1024
@@ -50,15 +57,30 @@ class SearchResponse(BaseModel):
     results: list[SearchResult]
 
 
-class AskRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=2000)
-    top_k: int = Field(default=5, ge=1, le=20)
+class _PostFilterFields(BaseModel):
     author_name: str | None = None
     ai_tags: list[str] | None = None
     after_ts: int | None = None
     before_ts: int | None = None
     date_field: DateField = "posted_ts"
     sort_by: SortField = "relevance"
+    user_tags: list[str] | None = None
+    filter_mode: FilterMode = "any"
+    collections: list[str] | None = None
+    is_read: bool | None = None
+    is_starred: bool | None = None
+    content_type: str | None = None
+    group_by_author: bool = False
+
+
+class SearchRequest(_PostFilterFields):
+    query: str | None = Field(default=None, max_length=2000)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class AskRequest(_PostFilterFields):
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
 
     @field_validator("query")
     @classmethod
@@ -66,6 +88,25 @@ class AskRequest(BaseModel):
         if not value.strip():
             raise ValueError("query must not be blank.")
         return value
+
+
+def _filter_kwargs(filters: _PostFilterFields) -> dict[str, Any]:
+    """Extract shared search filter keyword arguments for search_posts."""
+    return {
+        "author_name": filters.author_name,
+        "ai_tags": filters.ai_tags,
+        "after_ts": filters.after_ts,
+        "before_ts": filters.before_ts,
+        "date_field": filters.date_field,
+        "sort_by": filters.sort_by,
+        "user_tags": filters.user_tags,
+        "filter_mode": filters.filter_mode,
+        "collections": filters.collections,
+        "is_read": filters.is_read,
+        "is_starred": filters.is_starred,
+        "content_type": filters.content_type,
+        "group_by_author": filters.group_by_author,
+    }
 
 
 class AskResponse(BaseModel):
@@ -329,6 +370,32 @@ async def update_post_annotations_endpoint(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.get(
+    "/v1/facets",
+    response_model=FacetsResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+def facets_endpoint(
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    is_read: Annotated[bool | None, Query()] = None,
+    is_starred: Annotated[bool | None, Query()] = None,
+    collection: Annotated[str | None, Query()] = None,
+    posted_after: Annotated[int | None, Query()] = None,
+    posted_before: Annotated[int | None, Query()] = None,
+) -> FacetsResponse:
+    """Return faceted counts across tags, user_tags, collections, authors, and content types."""
+    client = get_qdrant_client()
+    return get_facets(
+        client=client,
+        limit=limit,
+        is_read=is_read,
+        is_starred=is_starred,
+        collection=collection,
+        posted_after=posted_after,
+        posted_before=posted_before,
+    )
+
+
 @app.post(
     "/ingest",
     response_model=IngestResponse,
@@ -357,6 +424,13 @@ def search_endpoint(
     before_ts: Annotated[int | None, Query()] = None,
     date_field: Annotated[DateField, Query()] = "posted_ts",
     sort_by: Annotated[SortField, Query()] = "relevance",
+    user_tags: Annotated[list[str] | None, Query()] = None,
+    filter_mode: Annotated[FilterMode, Query()] = "any",
+    collections: Annotated[list[str] | None, Query()] = None,
+    is_read: Annotated[bool | None, Query()] = None,
+    is_starred: Annotated[bool | None, Query()] = None,
+    content_type: Annotated[str | None, Query()] = None,
+    group_by_author: Annotated[bool, Query()] = False,
 ) -> SearchResponse:
     """Hybrid search (or query-less browse) with fuzzy author, tag, date, and sort options."""
     client = get_qdrant_client()
@@ -370,6 +444,30 @@ def search_endpoint(
         before_ts=before_ts,
         date_field=date_field,
         sort_by=sort_by,
+        user_tags=user_tags,
+        filter_mode=filter_mode,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+        content_type=content_type,
+        group_by_author=group_by_author,
+    )
+    return SearchResponse(results=[to_search_result(pt) for pt in points])
+
+
+@app.post(
+    "/v1/search",
+    response_model=SearchResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+def v1_search_endpoint(body: SearchRequest) -> SearchResponse:
+    """Hybrid search (or query-less browse) with V2 filters and optional author grouping."""
+    client = get_qdrant_client()
+    points = search_posts(
+        client=client,
+        query=body.query,
+        limit=body.limit,
+        **_filter_kwargs(body),
     )
     return SearchResponse(results=[to_search_result(pt) for pt in points])
 
@@ -386,12 +484,7 @@ def ask_endpoint(body: AskRequest) -> AskResponse:
         client=client,
         query=body.query,
         limit=body.top_k,
-        author_name=body.author_name,
-        ai_tags=body.ai_tags,
-        after_ts=body.after_ts,
-        before_ts=body.before_ts,
-        date_field=body.date_field,
-        sort_by=body.sort_by,
+        **_filter_kwargs(body),
     )
     sources = [to_search_result(pt) for pt in points]
     answer = synthesize_answer(
@@ -400,3 +493,13 @@ def ask_endpoint(body: AskRequest) -> AskResponse:
         client=get_genai_client(),
     )
     return AskResponse(answer=answer, sources=sources)
+
+
+@app.post(
+    "/v1/ask",
+    response_model=AskResponse,
+    dependencies=[Depends(require_bearer_auth)],
+)
+def v1_ask_endpoint(body: AskRequest) -> AskResponse:
+    """V2 alias for POST /ask supporting extended filters and author grouping."""
+    return ask_endpoint(body)

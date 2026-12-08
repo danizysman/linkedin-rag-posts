@@ -8,9 +8,17 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from src.annotations import PostNotFoundError, update_post_annotations
-from src.db import DateField, SortField, get_point_by_urn, get_qdrant_client, search_posts
+from src.db import (
+    DateField,
+    FilterMode,
+    SortField,
+    get_facets,
+    get_point_by_urn,
+    get_qdrant_client,
+    search_posts,
+)
 from src.rag import synthesize_answer, to_search_result
-from src.schemas import AnnotationUpdateRequest
+from src.schemas import AnnotationUpdateRequest, FacetField
 from src.storage import get_export_storage
 
 mcp = MCPServer("linkedin-saved-rag")
@@ -51,6 +59,13 @@ def search_saved_posts(
     after_date: str | None = None,
     date_field: DateField = "posted_ts",
     sort_by: SortField = "relevance",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
+    group_by_author: bool = False,
 ) -> list[dict[str, Any]]:
     """Search or browse saved LinkedIn posts.
 
@@ -58,7 +73,9 @@ def search_saved_posts(
     latest post by an author: author_name="...", limit=1). `author_name` matching ignores
     case, accents, emojis, and extra name parts. `sort_by` is "relevance" (hybrid dense +
     BM25 RRF) or a timestamp field ("posted_ts", "saved_ts", "ingested_at") to order
-    results newest-first.
+    results newest-first. Supports V2 filters (`user_tags` with `filter_mode="any"|"all"`,
+    `collections`, `is_read`, `is_starred`, `content_type`) and `group_by_author=True`
+    to cap results to one post per author.
     """
     bounded_limit = _validate_positive_bound(limit, "limit", 50)
     client = get_qdrant_client()
@@ -72,6 +89,13 @@ def search_saved_posts(
         before_ts=before_ts,
         date_field=date_field,
         sort_by=sort_by,
+        user_tags=user_tags,
+        filter_mode=filter_mode,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+        content_type=content_type,
+        group_by_author=group_by_author,
     )
     return [to_search_result(pt).model_dump() for pt in points]
 
@@ -98,10 +122,18 @@ def ask_saved_posts(
     after_date: str | None = None,
     date_field: DateField = "posted_ts",
     sort_by: SortField = "relevance",
+    user_tags: list[str] | None = None,
+    filter_mode: FilterMode = "any",
+    collections: list[str] | None = None,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    content_type: str | None = None,
+    group_by_author: bool = False,
 ) -> dict[str, Any]:
     """Retrieve top-k saved LinkedIn posts and synthesize a cited answer.
 
-    Supports the same author, tag, date-range, and sort options as search_saved_posts.
+    Supports the same author, tag, annotation, date-range, grouping, and sort options
+    as search_saved_posts.
     """
     bounded_top_k = _validate_positive_bound(top_k, "top_k", 20)
     client = get_qdrant_client()
@@ -115,6 +147,13 @@ def ask_saved_posts(
         before_ts=before_ts,
         date_field=date_field,
         sort_by=sort_by,
+        user_tags=user_tags,
+        filter_mode=filter_mode,
+        collections=collections,
+        is_read=is_read,
+        is_starred=is_starred,
+        content_type=content_type,
+        group_by_author=group_by_author,
     )
     sources = [to_search_result(pt) for pt in points]
     answer = synthesize_answer(query=query, sources=sources)
@@ -122,6 +161,32 @@ def ask_saved_posts(
         "answer": answer,
         "sources": [src.model_dump() for src in sources],
     }
+
+
+@mcp.tool()
+def list_facets(
+    field: FacetField,
+    limit: int = 25,
+    is_read: bool | None = None,
+    is_starred: bool | None = None,
+    collection: str | None = None,
+    posted_after: int | None = None,
+    posted_before: int | None = None,
+) -> dict[str, Any]:
+    """List top facet values and post counts for a metadata field, optionally scoped by filters."""
+    bounded_limit = _validate_positive_bound(limit, "limit", 100)
+    client = get_qdrant_client()
+    result = get_facets(
+        client=client,
+        fields=(field,),
+        limit=bounded_limit,
+        is_read=is_read,
+        is_starred=is_starred,
+        collection=collection,
+        posted_after=posted_after,
+        posted_before=posted_before,
+    )
+    return result.model_dump()
 
 
 @mcp.tool()

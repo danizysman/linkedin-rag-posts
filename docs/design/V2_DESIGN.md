@@ -140,7 +140,7 @@ To keep DuckDB analytics fast (under 150 ms) without scanning thousands of small
 - [x] **Goldfish 2 — Annotation Mutation & Audit Log:**
   - [x] Implement `PATCH /v1/posts/{post_urn}` and MCP `annotate_post` via a shared mutation helper, writing append-only JSONL events to GCS.
   - [x] Add unit tests for tag normalization, set arithmetic, length validation, and 404 handling.
-- **Goldfish 3 — Facets & Extended Hybrid Filters:**
-  - Implement `GET /v1/facets`, `group_by_author`, and new filter predicates across the database, REST API, and MCP layers + unit tests.
+- [x] **Goldfish 3 — Facets & Extended Hybrid Filters:**
+  - [x] Implement `GET /v1/facets`, `group_by_author`, and new filter predicates across the database, REST API, and MCP layers + unit tests.
 - **Goldfish 4 — DuckDB Analytics & Parquet Compaction:**
   - Add `duckdb` dependency, implement Parquet snapshot compaction and `GET /v1/analytics` + MCP `get_library_analytics` + unit tests.
