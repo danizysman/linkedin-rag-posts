@@ -606,6 +606,12 @@ def get_facets(
         before_ts=posted_before,
         date_field="posted_ts",
     )
+    if not client.collection_exists(collection_name):
+        return FacetsResponse(
+            total_matching=0,
+            facets={field_name: [] for field_name in target_fields},
+        )
+
     total_matching = client.count(
         collection_name=collection_name,
         count_filter=facet_filter,
@@ -614,17 +620,43 @@ def get_facets(
 
     facets: dict[FacetField, list[FacetValueCount]] = {}
     for field_name in target_fields:
-        response = client.facet(
-            collection_name=collection_name,
-            key=FACET_FIELD_KEYS[field_name],
-            facet_filter=facet_filter,
-            limit=limit,
-        )
-        facets[field_name] = [
-            FacetValueCount(value=str(hit.value), count=hit.count)
-            for hit in response.hits
-            if hit.value is not None
-        ]
+        try:
+            response = client.facet(
+                collection_name=collection_name,
+                key=FACET_FIELD_KEYS[field_name],
+                facet_filter=facet_filter,
+                limit=limit,
+            )
+            facets[field_name] = [
+                FacetValueCount(value=str(hit.value), count=hit.count)
+                for hit in response.hits
+                if hit.value is not None
+            ]
+        except Exception as exc:
+            if field_name != "author_name_norm":
+                raise
+            logger.warning(
+                "Facet on %s failed (%s); falling back to keyword author_name.",
+                field_name,
+                exc,
+            )
+            fallback_resp = client.facet(
+                collection_name=collection_name,
+                key="author_name",
+                facet_filter=facet_filter,
+                limit=limit,
+            )
+            merged_counts: dict[str, int] = {}
+            for hit in fallback_resp.hits:
+                if hit.value is None:
+                    continue
+                norm = normalize_author_name(str(hit.value)) or str(hit.value).strip().lower()
+                if norm:
+                    merged_counts[norm] = merged_counts.get(norm, 0) + hit.count
+            facets[field_name] = [
+                FacetValueCount(value=val, count=cnt)
+                for val, cnt in sorted(merged_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            ][:limit]
 
     return FacetsResponse(total_matching=total_matching, facets=facets)
 
@@ -685,16 +717,30 @@ def hybrid_search(
     ]
 
     if group_by_author:
-        grouped = client.query_points_groups(
-            collection_name=collection_name,
-            group_by="author_name_norm",
-            prefetch=prefetch,
-            query=models.FusionQuery(fusion=models.Fusion.RRF),
-            limit=limit,
-            group_size=1,
-            with_payload=True,
-        )
-        return [hit for group in grouped.groups for hit in group.hits][:limit]
+        try:
+            grouped = client.query_points_groups(
+                collection_name=collection_name,
+                group_by="author_name_norm",
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=limit,
+                group_size=1,
+                with_payload=True,
+            )
+            return [hit for group in grouped.groups for hit in group.hits][:limit]
+        except Exception as exc:  # noqa: BLE001 - e.g. Qdrant Cloud rejects TEXT group_by
+            logger.warning(
+                "Grouped hybrid query on author_name_norm failed (%s); deduplicating in Python.",
+                exc,
+            )
+            response = client.query_points(
+                collection_name=collection_name,
+                prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                limit=prefetch_limit,
+                with_payload=True,
+            )
+            return _dedupe_by_author(response.points, limit)
 
     response = client.query_points(
         collection_name=collection_name,

@@ -451,3 +451,18 @@ def test_rest_patch_and_mcp_annotate_post_parity(
     events = (tmp_path / ANNOTATION_EVENTS_BLOB).read_text(encoding="utf-8").splitlines()
     assert len(events) == 2
     assert [json.loads(line)["post_urn"] for line in events] == [urn_rest, urn_mcp]
+
+    # URL-encoded URN colons decode cleanly without path truncation
+    with _api_client(qdrant, storage) as client:
+        encoded_urn = urn_rest.replace(":", "%3A")
+        encoded_resp = client.patch(
+            f"/v1/posts/{encoded_urn}",
+            headers={"Authorization": "Bearer patch-secret"},
+            json={"is_read": False},
+        )
+        assert encoded_resp.status_code == 200
+        assert encoded_resp.json()["post_urn"] == urn_rest
+        assert encoded_resp.json()["is_read"] is False
+
+    events_after = (tmp_path / ANNOTATION_EVENTS_BLOB).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["post_urn"] for line in events_after] == [urn_rest, urn_mcp, urn_rest]

@@ -407,6 +407,40 @@ def test_browse_grouped_fallback_when_order_by_fails() -> None:
     ]
 
 
+def test_qdrant_cloud_fallbacks_for_missing_collection_author_facet_and_hybrid_group_by() -> None:
+    empty_qdrant = QdrantClient(":memory:")
+    missing_facets = get_facets(empty_qdrant, limit=10)
+    assert missing_facets.total_matching == 0
+    assert all(buckets == [] for buckets in missing_facets.facets.values())
+
+    qdrant = _seed_library()
+    original_facet = qdrant.facet
+
+    def _reject_text_author_facet(*, key: str, **kwargs: Any) -> Any:
+        if key == "author_name_norm":
+            raise RuntimeError("No appropriate index for faceting: author_name_norm")
+        return original_facet(key=key, **kwargs)
+
+    with patch.object(qdrant, "facet", side_effect=_reject_text_author_facet):
+        facets = get_facets(qdrant, fields=("author_name_norm", "tags"), limit=10)
+    assert [(h.value, h.count) for h in facets.facets["author_name_norm"]] == [
+        ("alice", 3),
+        ("bob", 1),
+        ("carol", 1),
+    ]
+
+    with (
+        _fake_embed_models(),
+        patch.object(qdrant, "query_points_groups", side_effect=RuntimeError("TEXT group_by")),
+    ):
+        grouped = search_posts(qdrant, query="Hybrid RRF", limit=10, group_by_author=True)
+    assert [pt.payload["post_urn"] for pt in grouped] == [
+        "urn:li:activity:1",
+        "urn:li:activity:4",
+        "urn:li:activity:5",
+    ]
+
+
 def test_rest_facets_search_ask_and_mcp_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RAG_API_KEY", "v2-facets-secret")
     qdrant = _seed_library()

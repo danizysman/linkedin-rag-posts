@@ -143,16 +143,15 @@ def _normalize_point_row(point: Any) -> tuple[Any, ...]:
     )
 
 
-def scroll_all_points(
+def iter_point_batches(
     client: QdrantClient,
     collection_name: str = COLLECTION_NAME,
     batch_size: int = DEFAULT_SCROLL_BATCH_SIZE,
-) -> list[Any]:
-    """Scroll all points from Qdrant in batches without vectors."""
+) -> Iterator[list[Any]]:
+    """Yield scrolled Qdrant point batches without vectors."""
     if not client.collection_exists(collection_name):
-        return []
+        return
 
-    points: list[Any] = []
     offset: Any = None
     while True:
         records, next_offset = client.scroll(
@@ -162,32 +161,53 @@ def scroll_all_points(
             with_payload=True,
             with_vectors=False,
         )
-        points.extend(records)
+        if records:
+            yield records
         if next_offset is None or not records:
             break
         offset = next_offset
+
+
+def scroll_all_points(
+    client: QdrantClient,
+    collection_name: str = COLLECTION_NAME,
+    batch_size: int = DEFAULT_SCROLL_BATCH_SIZE,
+) -> list[Any]:
+    """Scroll all points from Qdrant in batches without vectors."""
+    points: list[Any] = []
+    for batch in iter_point_batches(client, collection_name=collection_name, batch_size=batch_size):
+        points.extend(batch)
     return points
 
 
-def build_snapshot_parquet(points: Sequence[Any]) -> bytes:
-    """Serialize scrolled Qdrant points into a single ZSTD-compressed Parquet byte payload."""
-    rows = [_normalize_point_row(point) for point in points]
+def _write_batches_to_parquet(point_batches: Iterator[Sequence[Any]]) -> tuple[bytes, int]:
+    """Stream point batches into an in-memory DuckDB table and serialize to Parquet bytes."""
     tmp_path: Path | None = None
     con = duckdb.connect(":memory:")
+    row_count = 0
     try:
         con.execute("SET TimeZone = 'UTC'")
         con.execute(_POSTS_TABLE_DDL)
-        if rows:
-            con.executemany(_INSERT_POST_SQL, rows)
+        for batch in point_batches:
+            rows = [_normalize_point_row(point) for point in batch]
+            if rows:
+                con.executemany(_INSERT_POST_SQL, rows)
+                row_count += len(rows)
         with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         escaped_path = _escape_sql_path(tmp_path)
         con.execute(f"COPY posts TO '{escaped_path}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-        return tmp_path.read_bytes()
+        return tmp_path.read_bytes(), row_count
     finally:
         con.close()
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def build_snapshot_parquet(points: Sequence[Any]) -> bytes:
+    """Serialize scrolled Qdrant points into a single ZSTD-compressed Parquet byte payload."""
+    parquet_bytes, _ = _write_batches_to_parquet(iter((points,)) if points else iter(()))
+    return parquet_bytes
 
 
 def compact_snapshot(
@@ -202,13 +222,14 @@ def compact_snapshot(
     qdrant = client or get_qdrant_client()
     target_storage = storage or get_export_storage()
 
-    points = scroll_all_points(qdrant, collection_name=collection_name, batch_size=batch_size)
-    parquet_bytes = build_snapshot_parquet(points)
+    parquet_bytes, row_count = _write_batches_to_parquet(
+        iter_point_batches(qdrant, collection_name=collection_name, batch_size=batch_size)
+    )
     snapshot_uri = target_storage.write_snapshot(parquet_bytes)
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     return CompactSnapshotResponse(
         snapshot_uri=snapshot_uri,
-        row_count=len(points),
+        row_count=row_count,
         byte_size=len(parquet_bytes),
         compacted_at=datetime.now(UTC),
         duration_ms=duration_ms,
@@ -252,14 +273,19 @@ def _query_annotation_coverage(
         f"""
         SELECT
             COUNT(*)::BIGINT AS total_posts,
-            COALESCE(SUM(CASE WHEN is_starred THEN 1 ELSE 0 END), 0)::BIGINT AS starred_count,
-            COALESCE(SUM(CASE WHEN is_read THEN 1 ELSE 0 END), 0)::BIGINT AS read_count,
+            COALESCE(SUM(CASE WHEN COALESCE(is_starred, FALSE) THEN 1 ELSE 0 END), 0)::BIGINT
+                AS starred_count,
+            COALESCE(SUM(CASE WHEN COALESCE(is_read, FALSE) THEN 1 ELSE 0 END), 0)::BIGINT
+                AS read_count,
             CASE
                 WHEN COUNT(*) = 0 THEN 0.0
-                ELSE ROUND(100.0 * SUM(CASE WHEN is_read THEN 1 ELSE 0 END) / COUNT(*), 2)
+                ELSE ROUND(
+                    100.0 * SUM(CASE WHEN COALESCE(is_read, FALSE) THEN 1 ELSE 0 END) / COUNT(*),
+                    2
+                )
             END AS read_percentage,
             COALESCE(
-                SUM(CASE WHEN length(trim(user_notes)) > 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN length(trim(COALESCE(user_notes, ''))) > 0 THEN 1 ELSE 0 END),
                 0
             )::BIGINT AS annotated_notes_count
         FROM read_parquet('{parquet_path}')
@@ -337,10 +363,20 @@ def _query_unread_backlog_by_tag(
     rows = con.execute(
         f"""
         WITH raw_tags AS (
-            SELECT post_urn, is_read, UNNEST(ai_tags) AS tag, 1 AS in_ai, 0 AS in_user
+            SELECT
+                post_urn,
+                COALESCE(is_read, FALSE) AS is_read,
+                UNNEST(COALESCE(ai_tags, []::VARCHAR[])) AS tag,
+                1 AS in_ai,
+                0 AS in_user
             FROM read_parquet('{parquet_path}')
             UNION ALL
-            SELECT post_urn, is_read, UNNEST(user_tags) AS tag, 0 AS in_ai, 1 AS in_user
+            SELECT
+                post_urn,
+                COALESCE(is_read, FALSE) AS is_read,
+                UNNEST(COALESCE(user_tags, []::VARCHAR[])) AS tag,
+                0 AS in_ai,
+                1 AS in_user
             FROM read_parquet('{parquet_path}')
         ),
         per_post_tags AS (
@@ -389,18 +425,25 @@ def _query_top_authors(
     rows = con.execute(
         f"""
         SELECT
-            arg_max(author_name, COALESCE(saved_ts, ingested_at, posted_ts, 0)) AS author_name,
-            author_name_norm,
+            arg_max(
+                COALESCE(author_name, ''),
+                COALESCE(saved_ts, ingested_at, posted_ts, 0)
+            ) AS author_name,
+            COALESCE(author_name_norm, '') AS author_name_norm,
             COUNT(*)::BIGINT AS total_posts,
-            COALESCE(SUM(CASE WHEN is_starred THEN 1 ELSE 0 END), 0)::BIGINT AS starred_count,
+            COALESCE(SUM(CASE WHEN COALESCE(is_starred, FALSE) THEN 1 ELSE 0 END), 0)::BIGINT
+                AS starred_count,
             ROUND(
-                COALESCE(SUM(CASE WHEN is_starred THEN 1 ELSE 0 END), 0)::DOUBLE / COUNT(*),
+                COALESCE(
+                    SUM(CASE WHEN COALESCE(is_starred, FALSE) THEN 1 ELSE 0 END),
+                    0
+                )::DOUBLE / COUNT(*),
                 4
             ) AS starred_ratio,
             MAX(COALESCE(saved_ts, ingested_at))::BIGINT AS latest_save_ts
         FROM read_parquet('{parquet_path}')
-        WHERE length(trim(author_name_norm)) > 0
-        GROUP BY author_name_norm
+        WHERE length(trim(COALESCE(author_name_norm, ''))) > 0
+        GROUP BY COALESCE(author_name_norm, '')
         ORDER BY total_posts DESC, starred_count DESC, author_name_norm ASC
         LIMIT ?
         """,

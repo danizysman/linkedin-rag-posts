@@ -384,3 +384,50 @@ def test_rest_analytics_auth_404_when_missing_and_mcp_parity(
         # Invalid metric rejected without running SQL
         with pytest.raises(ValueError, match="Unsupported analytics metric"):
             query_library_analytics("SELECT * FROM posts", storage=storage)  # type: ignore[arg-type]
+
+
+def test_duckdb_rollups_handle_nullable_parquet_columns(tmp_path: Path) -> None:
+    parquet_path = tmp_path / "nullable.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE posts (
+                post_urn VARCHAR,
+                author_name VARCHAR,
+                author_name_norm VARCHAR,
+                ai_tags VARCHAR[],
+                user_tags VARCHAR[],
+                user_notes VARCHAR,
+                collections VARCHAR[],
+                is_read BOOLEAN,
+                is_starred BOOLEAN,
+                content_type VARCHAR,
+                posted_ts BIGINT,
+                saved_ts BIGINT,
+                ingested_at BIGINT
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO posts VALUES
+                ('urn:li:activity:1', 'Alice', 'alice', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1708000000),
+                ('urn:li:activity:2', NULL, NULL, ['rag'], ['evals'], 'note', ['c1'], TRUE, TRUE, 'post', 1708000000, 1708000100, 1708000200)
+            """
+        )
+        con.execute(f"COPY posts TO '{parquet_path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    storage = LocalExportStorage(tmp_path)
+    storage.write_snapshot(parquet_path.read_bytes())
+    summary = get_library_analytics_summary(storage=storage)
+
+    assert summary.annotation_coverage.total_posts == 2
+    assert summary.annotation_coverage.starred_count == 1
+    assert summary.annotation_coverage.read_count == 1
+    assert summary.annotation_coverage.read_percentage == 50.0
+    assert summary.annotation_coverage.annotated_notes_count == 1
+    assert [row.tag for row in summary.unread_backlog_by_tag] == ["evals", "rag"]
+    assert [row.author_name_norm for row in summary.top_authors] == ["alice"]
