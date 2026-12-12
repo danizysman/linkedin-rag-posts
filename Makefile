@@ -45,11 +45,12 @@ deploy:
 			--region="$(REGION)" \
 			--service-account="$$RUNTIME_SA" \
 			--min-instances=0 \
-			--max-instances=3 \
+			--max-instances=1 \
 			--concurrency=10 \
 			--memory=2Gi \
 			--cpu=1 \
 			--cpu-boost \
+			--no-cpu-throttling \
 			--timeout=300 \
 			--allow-unauthenticated \
 			--set-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=$$PROJECT_ID,GOOGLE_CLOUD_LOCATION=global,QDRANT_URL=$$CLOUD_QDRANT_URL,GCS_BUCKET=$$GCS_BUCKET,FASTEMBED_CACHE_PATH=/app/.cache/fastembed" \

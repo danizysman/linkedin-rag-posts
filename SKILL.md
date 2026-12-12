@@ -150,7 +150,7 @@ get_library_analytics(
 ```
 
 - Runs a bounded, read-only DuckDB query against the compacted `snapshots/posts.parquet` snapshot.
-- Returns `{"error": "snapshot_not_found", "detail": ...}` if `POST /v1/admin/compact-snapshot` has not been run yet.
+- Returns `{"error": "snapshot_not_found", "detail": ...}` if no snapshot has been compacted yet (`POST /v1/exports` refreshes it automatically in the background when new or updated posts are ingested, and `POST /v1/admin/compact-snapshot` triggers compaction on demand).
 
 ## Query workflows
 
