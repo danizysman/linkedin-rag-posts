@@ -14,18 +14,27 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import duckdb
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import NotFound
 from google.genai.errors import APIError
 from qdrant_client import QdrantClient, models
 
+import src.main as main_mod
+from src.analytics import get_library_analytics_summary
 from src.config import Settings
 from src.db import COLLECTION_NAME, make_point_id
 from src.enrich import PostEnrichment, _cached_genai_client, get_genai_client
 from src.ingest import ingest_export
-from src.main import MAX_EXPORT_BYTES, app
-from src.schemas import FailedRowRecord, IngestionManifest
+from src.main import (
+    _COMPACTION_LOCK,
+    MAX_EXPORT_BYTES,
+    _run_background_snapshot_compaction,
+    app,
+)
+from src.schemas import CompactSnapshotResponse, FailedRowRecord, IngestionManifest
 from src.storage import GCSExportStorage, LocalExportStorage, get_export_storage
 
 
@@ -671,3 +680,333 @@ def test_gcs_export_storage_and_get_export_storage(
     ):
         local.write_raw_export("exp_fail", b"[]", export_date=date(2026, 12, 6))
     assert [p for p in (tmp_path / "raw").glob("*.tmp")] == []
+
+
+def test_post_exports_schedules_background_compaction_only_when_ingested(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("RAG_API_KEY", "compact-secret")
+    storage = LocalExportStorage(tmp_path)
+    qdrant = QdrantClient(":memory:")
+    headers = {"Authorization": "Bearer compact-secret"}
+
+    post_v1 = {
+        "post_urn": "urn:li:activity:901",
+        "post_text": "Initial post for automatic snapshot compaction.",
+        "author_name": "Alice",
+    }
+    post_v2 = {
+        "post_urn": "urn:li:activity:901",
+        "post_text": "Updated post text for automatic snapshot compaction.",
+        "author_name": "Alice",
+    }
+
+    with (
+        _api_test_client(qdrant=qdrant, storage=storage) as client,
+        patch("src.ingest.enrich_post") as mock_enrich,
+        patch("src.ingest.embed_texts", side_effect=_fake_embed),
+    ):
+        mock_enrich.return_value = PostEnrichment(ai_tags=["rag"], ai_summary="Summary.")
+
+        with patch("src.main.compact_snapshot") as mock_compact:
+            mock_compact.return_value = CompactSnapshotResponse(
+                snapshot_uri="local/snapshots/posts.parquet",
+                row_count=1,
+                byte_size=128,
+                compacted_at=datetime.now(UTC),
+                duration_ms=5,
+            )
+            resp_new = client.post("/v1/exports", json=[post_v1], headers=headers)
+            assert resp_new.status_code == 200
+            assert resp_new.json()["new_count"] == 1
+            assert mock_compact.call_count == 1
+
+        # Duplicate-only batch must skip compaction
+        with patch("src.main.compact_snapshot") as mock_compact:
+            resp_dup = client.post("/v1/exports", json=[post_v1], headers=headers)
+            assert resp_dup.status_code == 200
+            dup_body = resp_dup.json()
+            assert dup_body["new_count"] == 0
+            assert dup_body["updated_count"] == 0
+            assert dup_body["skipped_count"] == 1
+            mock_compact.assert_not_called()
+
+        # All-malformed batch (status == "failed") must skip compaction
+        with patch("src.main.compact_snapshot") as mock_compact:
+            resp_failed = client.post(
+                "/v1/exports",
+                json=[{"post_urn": "bad", "post_text": "Malformed"}],
+                headers=headers,
+            )
+            assert resp_failed.status_code == 200
+            failed_body = resp_failed.json()
+            assert failed_body["status"] == "failed"
+            assert failed_body["failed_count"] == 1
+            assert failed_body["new_count"] == 0
+            assert failed_body["updated_count"] == 0
+            mock_compact.assert_not_called()
+
+        # Duplicate + malformed batch (completed_with_errors, 0 ingested) must skip compaction
+        with patch("src.main.compact_snapshot") as mock_compact:
+            resp_dup_err = client.post(
+                "/v1/exports",
+                json=[post_v1, {"post_urn": "bad", "post_text": "Malformed"}],
+                headers=headers,
+            )
+            assert resp_dup_err.status_code == 200
+            dup_err_body = resp_dup_err.json()
+            assert dup_err_body["status"] == "completed_with_errors"
+            assert dup_err_body["skipped_count"] == 1
+            assert dup_err_body["failed_count"] == 1
+            assert dup_err_body["new_count"] == 0
+            assert dup_err_body["updated_count"] == 0
+            mock_compact.assert_not_called()
+
+        # Partial failure with a new post (completed_with_errors, new_count > 0) must compact
+        with patch("src.main.compact_snapshot") as mock_compact:
+            mock_compact.return_value = CompactSnapshotResponse(
+                snapshot_uri="local/snapshots/posts.parquet",
+                row_count=2,
+                byte_size=256,
+                compacted_at=datetime.now(UTC),
+                duration_ms=5,
+            )
+            resp_partial = client.post(
+                "/v1/exports",
+                json=[
+                    {"post_urn": "urn:li:activity:903", "post_text": "Valid partial post"},
+                    {"post_urn": "bad", "post_text": "Malformed"},
+                ],
+                headers=headers,
+            )
+            assert resp_partial.status_code == 200
+            partial_body = resp_partial.json()
+            assert partial_body["status"] == "completed_with_errors"
+            assert partial_body["new_count"] == 1
+            assert partial_body["failed_count"] == 1
+            assert mock_compact.call_count == 1
+
+        # Updated post (updated_count > 0) must trigger compaction and write valid updated Parquet
+        resp_upd = client.post("/v1/exports", json=[post_v2], headers=headers)
+        assert resp_upd.status_code == 200
+        assert resp_upd.json()["updated_count"] == 1
+        snapshot_path = tmp_path / "snapshots" / "posts.parquet"
+        assert snapshot_path.exists()
+        summary = get_library_analytics_summary(storage=storage)
+        assert summary.annotation_coverage.total_posts == 2
+        con = duckdb.connect(":memory:")
+        try:
+            stored_texts = {
+                row[0]: row[1]
+                for row in con.execute(
+                    f"SELECT post_urn, post_text FROM read_parquet('{snapshot_path}')"
+                ).fetchall()
+            }
+        finally:
+            con.close()
+        assert stored_texts["urn:li:activity:901"] == post_v2["post_text"]
+
+        # Upsert failure must not trigger compaction
+        with (
+            patch.object(qdrant, "upsert", side_effect=RuntimeError("qdrant down")),
+            patch("src.main.compact_snapshot") as mock_compact,
+            pytest.raises(RuntimeError, match="qdrant down"),
+        ):
+            client.post(
+                "/v1/exports",
+                json=[{"post_urn": "urn:li:activity:902", "post_text": "Fail upsert"}],
+                headers=headers,
+            )
+        mock_compact.assert_not_called()
+
+
+def test_background_compaction_non_blocking_lock_coalesces_and_handles_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    storage = LocalExportStorage(tmp_path)
+    qdrant = MagicMock()
+    entered = threading.Event()
+    release = threading.Event()
+    active = 0
+    max_active = 0
+    calls = 0
+
+    def _slow_compact(*, client: Any, storage: Any) -> CompactSnapshotResponse:
+        nonlocal active, max_active, calls
+        calls += 1
+        active += 1
+        max_active = max(max_active, active)
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=5)
+        active -= 1
+        return CompactSnapshotResponse(
+            snapshot_uri="gs://bucket/snapshots/posts.parquet",
+            row_count=10,
+            byte_size=256,
+            compacted_at=datetime.now(UTC),
+            duration_ms=12,
+        )
+
+    with (
+        caplog.at_level("INFO", logger="src.main"),
+        patch("src.main.compact_snapshot", side_effect=_slow_compact),
+    ):
+        t1 = threading.Thread(
+            target=_run_background_snapshot_compaction,
+            kwargs={"qdrant": qdrant, "storage": storage},
+        )
+        t1.start()
+        assert entered.wait(timeout=5)
+
+        # Multiple overlapping calls must return immediately and coalesce into one trailing pass
+        for _ in range(3):
+            started = time.monotonic()
+            _run_background_snapshot_compaction(qdrant=qdrant, storage=storage)
+            elapsed = time.monotonic() - started
+            assert elapsed < 0.5
+
+        release.set()
+        t1.join(timeout=5)
+        assert not t1.is_alive()
+
+    assert calls == 2
+    assert max_active == 1
+    assert not _COMPACTION_LOCK.locked()
+    assert not main_mod._compaction_pending
+    assert "queued follow-up pass" in caplog.text
+    assert "row_count=10 duration_ms=12" in caplog.text
+
+    # Exceptions inside background compaction are logged and never crash or leak the lock
+    with (
+        caplog.at_level("ERROR", logger="src.main"),
+        patch("src.main.compact_snapshot", side_effect=RuntimeError("gcs outage")),
+    ):
+        _run_background_snapshot_compaction(qdrant=qdrant, storage=storage)
+    assert not _COMPACTION_LOCK.locked()
+    assert not main_mod._compaction_pending
+    assert "Background snapshot compaction failed." in caplog.text
+
+
+class _StallingSnapshotStorage(LocalExportStorage):
+    """LocalExportStorage that pauses or fails a targeted write_snapshot call."""
+
+    def __init__(self, root_dir: Path) -> None:
+        super().__init__(root_dir)
+        self.write_calls = 0
+        self.stall_call: int | None = None
+        self.fail_call: int | None = None
+        self.upload_started = threading.Event()
+        self.allow_upload_finish = threading.Event()
+
+    def write_snapshot(self, parquet_bytes: bytes) -> str:
+        self.write_calls += 1
+        call_num = self.write_calls
+        if call_num == self.stall_call:
+            self.upload_started.set()
+            assert self.allow_upload_finish.wait(timeout=5)
+        if call_num == self.fail_call:
+            raise RuntimeError("simulated GCS upload failure")
+        return super().write_snapshot(parquet_bytes)
+
+
+def test_manual_compaction_drains_overlapping_background_export_on_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("RAG_API_KEY", "manual-drain-secret")
+    headers = {"Authorization": "Bearer manual-drain-secret"}
+
+    async def _run_cases() -> None:
+        # Case 1: Manual compaction succeeds while POST /v1/exports queues a trailing pass
+        storage_ok = _StallingSnapshotStorage(tmp_path / "ok")
+        qdrant_ok = QdrantClient(":memory:")
+        with (
+            patch("src.main.get_qdrant_client", return_value=qdrant_ok),
+            patch("src.main.ensure_collection"),
+            patch("src.main.get_dense_model"),
+            patch("src.main.get_sparse_model"),
+            patch("src.main.get_export_storage", return_value=storage_ok),
+            patch("src.ingest.enrich_post") as mock_enrich,
+            patch("src.ingest.embed_texts", side_effect=_fake_embed),
+        ):
+            mock_enrich.return_value = PostEnrichment(ai_tags=["rag"], ai_summary="Summary.")
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r1 = await client.post(
+                    "/v1/exports",
+                    json=[{"post_urn": "urn:li:activity:1001", "post_text": "First post"}],
+                    headers=headers,
+                )
+                assert r1.status_code == 200
+
+                storage_ok.stall_call = 2
+                manual_task = asyncio.create_task(
+                    client.post("/v1/admin/compact-snapshot", headers=headers)
+                )
+                assert await asyncio.to_thread(storage_ok.upload_started.wait, 5)
+
+                r2 = await client.post(
+                    "/v1/exports",
+                    json=[{"post_urn": "urn:li:activity:1002", "post_text": "Second post"}],
+                    headers=headers,
+                )
+                assert r2.status_code == 200
+                assert r2.json()["new_count"] == 1
+
+                storage_ok.allow_upload_finish.set()
+                r_manual = await manual_task
+                assert r_manual.status_code == 200
+                assert r_manual.json()["row_count"] == 1
+
+                r_analytics = await client.get("/v1/analytics", headers=headers)
+                assert r_analytics.status_code == 200
+                assert r_analytics.json()["annotation_coverage"]["total_posts"] == 2
+                assert storage_ok.write_calls == 3
+                assert not main_mod._compaction_pending
+                assert not _COMPACTION_LOCK.locked()
+
+        # Case 2: Manual compaction fails while POST /v1/exports queues a trailing pass
+        storage_err = _StallingSnapshotStorage(tmp_path / "err")
+        qdrant_err = QdrantClient(":memory:")
+        with (
+            patch("src.main.get_qdrant_client", return_value=qdrant_err),
+            patch("src.main.ensure_collection"),
+            patch("src.main.get_dense_model"),
+            patch("src.main.get_sparse_model"),
+            patch("src.main.get_export_storage", return_value=storage_err),
+            patch("src.ingest.enrich_post") as mock_enrich,
+            patch("src.ingest.embed_texts", side_effect=_fake_embed),
+        ):
+            mock_enrich.return_value = PostEnrichment(ai_tags=["rag"], ai_summary="Summary.")
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                storage_err.stall_call = 1
+                storage_err.fail_call = 1
+                manual_task = asyncio.create_task(
+                    client.post("/v1/admin/compact-snapshot", headers=headers)
+                )
+                assert await asyncio.to_thread(storage_err.upload_started.wait, 5)
+
+                r_export = await client.post(
+                    "/v1/exports",
+                    json=[{"post_urn": "urn:li:activity:2001", "post_text": "Exported post"}],
+                    headers=headers,
+                )
+                assert r_export.status_code == 200
+                assert r_export.json()["new_count"] == 1
+
+                storage_err.allow_upload_finish.set()
+                r_manual = await manual_task
+                assert r_manual.status_code == 500
+
+                r_analytics = await client.get("/v1/analytics", headers=headers)
+                assert r_analytics.status_code == 200
+                assert r_analytics.json()["annotation_coverage"]["total_posts"] == 1
+                assert storage_err.write_calls == 2
+                assert not main_mod._compaction_pending
+                assert not _COMPACTION_LOCK.locked()
+
+    asyncio.run(_run_cases())

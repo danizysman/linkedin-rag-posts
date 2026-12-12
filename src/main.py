@@ -5,12 +5,24 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import re
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, field_validator
@@ -47,7 +59,13 @@ from src.schemas import (
     LibraryAnalyticsResponse,
     PostAnnotationsResponse,
 )
-from src.storage import get_export_storage
+from src.storage import ExportStorage, get_export_storage
+
+logger = logging.getLogger(__name__)
+
+_COMPACTION_LOCK = threading.Lock()
+_COMPACTION_STATE_LOCK = threading.Lock()
+_compaction_pending = False
 
 MAX_EXPORT_BYTES = 15 * 1024 * 1024
 MAX_EXPORT_ROWS = 5000
@@ -291,12 +309,80 @@ def auth_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _drain_pending_compactions_and_release(
+    *,
+    qdrant: Any,
+    storage: ExportStorage,
+) -> None:
+    """Run any queued compaction passes while holding _COMPACTION_LOCK, then release it."""
+    global _compaction_pending
+    owns_lock = True
+    try:
+        while True:
+            with _COMPACTION_STATE_LOCK:
+                if not _compaction_pending:
+                    _COMPACTION_LOCK.release()
+                    owns_lock = False
+                    return
+                _compaction_pending = False
+            try:
+                result = compact_snapshot(client=qdrant, storage=storage)
+                logger.info(
+                    "Background snapshot compaction completed: row_count=%d duration_ms=%d uri=%s",
+                    result.row_count,
+                    result.duration_ms,
+                    result.snapshot_uri,
+                )
+            except Exception:
+                logger.exception("Background snapshot compaction failed.")
+    except BaseException:
+        if owns_lock:
+            _COMPACTION_LOCK.release()
+        raise
+
+
+def _run_background_snapshot_compaction(
+    *,
+    qdrant: Any,
+    storage: ExportStorage,
+) -> None:
+    """Compact snapshots/posts.parquet in the background without overlapping runs."""
+    global _compaction_pending
+    with _COMPACTION_STATE_LOCK:
+        if not _COMPACTION_LOCK.acquire(blocking=False):
+            _compaction_pending = True
+            logger.info("Snapshot compaction already in progress; queued follow-up pass.")
+            return
+        _compaction_pending = True
+
+    _drain_pending_compactions_and_release(qdrant=qdrant, storage=storage)
+
+
+def _run_manual_snapshot_compaction(
+    *,
+    qdrant: Any,
+    storage: ExportStorage,
+) -> CompactSnapshotResponse:
+    """Serialize manual snapshot compaction and drain any trailing queued export pass."""
+    global _compaction_pending
+    _COMPACTION_LOCK.acquire()
+    try:
+        with _COMPACTION_STATE_LOCK:
+            _compaction_pending = False
+        return compact_snapshot(client=qdrant, storage=storage)
+    finally:
+        _drain_pending_compactions_and_release(qdrant=qdrant, storage=storage)
+
+
 @app.post(
     "/v1/exports",
     response_model=IngestionManifest,
     dependencies=[Depends(require_bearer_auth)],
 )
-async def create_export_endpoint(request: Request) -> IngestionManifest:
+async def create_export_endpoint(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> IngestionManifest:
     """Archive raw LinkedIn export JSON, run delta ETL, and return IngestionManifest."""
     media_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     if media_type != "application/json":
@@ -324,7 +410,7 @@ async def create_export_endpoint(request: Request) -> IngestionManifest:
     storage = get_export_storage()
     source_blob = await asyncio.to_thread(storage.write_raw_export, export_id, raw_bytes)
     qdrant = get_qdrant_client()
-    return await ingest_export(
+    manifest = await ingest_export(
         raw_rows=data,
         export_id=export_id,
         source_blob=source_blob,
@@ -332,6 +418,14 @@ async def create_export_endpoint(request: Request) -> IngestionManifest:
         qdrant_client=qdrant,
         settings=cfg,
     )
+    ingested_count = manifest.new_count + manifest.updated_count
+    if ingested_count > 0:
+        background_tasks.add_task(
+            _run_background_snapshot_compaction,
+            qdrant=qdrant,
+            storage=storage,
+        )
+    return manifest
 
 
 @app.get(
@@ -412,7 +506,7 @@ async def compact_snapshot_endpoint() -> CompactSnapshotResponse:
     """Scroll Qdrant payloads, build posts.parquet, and upload it atomically to storage."""
     qdrant = get_qdrant_client()
     storage = get_export_storage()
-    return await asyncio.to_thread(compact_snapshot, client=qdrant, storage=storage)
+    return await asyncio.to_thread(_run_manual_snapshot_compaction, qdrant=qdrant, storage=storage)
 
 
 @app.get(
