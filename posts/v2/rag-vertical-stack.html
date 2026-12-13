@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1080, initial-scale=1.0" />
+  <title>Local-First RAG Architecture</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg: #F3E9D8;
+      --shell: #EBE0CC;
+      --surface: #FAF5EC;
+      --badge-bg: #F3E4D3;
+      --rule: #DDD0BC;
+      --rule-strong: #CBBBA3;
+      --badge-rule: #DFC3AA;
+      --ink: #1F1915;
+      --umber: #574C43;
+      --terracotta: #C56A3C;
+      --clay: #A65329;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 1080px;
+      height: 1350px;
+      overflow: hidden;
+      background: var(--bg);
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Monaco, monospace;
+    }
+
+    .canvas {
+      width: 1080px;
+      height: 1350px;
+      padding: 38px 48px 34px 48px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .title {
+      font-family: 'DM Serif Display', Georgia, serif;
+      font-size: 50px;
+      font-weight: 400;
+      color: var(--ink);
+      letter-spacing: -0.015em;
+      line-height: 1.08;
+    }
+
+    .subtitle {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 23px;
+      font-weight: 500;
+      color: var(--umber);
+      letter-spacing: -0.005em;
+      line-height: 1.3;
+    }
+
+    /* Outer Local Execution Container */
+    .outer-shell {
+      position: relative;
+      width: 984px;
+      border-radius: 18px;
+      border: 1px dashed var(--rule-strong);
+      background: var(--shell);
+      padding: 48px 32px 32px 32px;
+      margin-top: 10px;
+      flex-shrink: 0;
+    }
+
+    .shell-badge {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      transform: translate(-50%, -50%);
+      z-index: 5;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 18px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      color: var(--clay);
+      font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Monaco, monospace;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .shell-badge-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--terracotta);
+      flex-shrink: 0;
+    }
+
+    /* Vertical Stack Stage: 920 x 774 */
+    .stack-stage {
+      position: relative;
+      width: 920px;
+      height: 774px;
+    }
+
+    .flow-svg {
+      position: absolute;
+      inset: 0;
+      width: 920px;
+      height: 774px;
+      overflow: visible;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    /* Layer Cards */
+    .layer-card {
+      position: absolute;
+      left: 0;
+      width: 920px;
+      height: 114px;
+      background: var(--surface);
+      border-radius: 14px;
+      border: 1px solid var(--rule);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      z-index: 3;
+    }
+
+    .layer-left {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+
+    .icon-badge {
+      width: 52px;
+      height: 52px;
+      border-radius: 11px;
+      background: var(--badge-bg);
+      border: 1px solid var(--badge-rule);
+      color: var(--clay);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .layer-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .stage-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Monaco, monospace;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--clay);
+      line-height: 1.1;
+    }
+
+    .stage-num {
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      background: var(--badge-bg);
+      border: 1px solid var(--badge-rule);
+      color: var(--clay);
+    }
+
+    .layer-title {
+      font-family: 'DM Serif Display', Georgia, serif;
+      font-size: 28px;
+      font-weight: 400;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+      line-height: 1.15;
+    }
+
+    .spec-pill {
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Monaco, monospace;
+      font-size: 20px;
+      font-weight: 600;
+      white-space: nowrap;
+      line-height: 1.2;
+      background: var(--badge-bg);
+      border: 1px solid var(--badge-rule);
+      color: var(--clay);
+    }
+
+    /* Bottom 3-Column Metric Strip */
+    .metric-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      width: 984px;
+      flex-shrink: 0;
+    }
+
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 14px;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .metric-top {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .metric-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--terracotta);
+      flex-shrink: 0;
+    }
+
+    .metric-value {
+      font-family: 'DM Serif Display', Georgia, serif;
+      font-size: 30px;
+      font-weight: 400;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+      line-height: 1.15;
+    }
+
+    .metric-sub {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 22px;
+      font-weight: 500;
+      color: var(--umber);
+      padding-left: 19px;
+      line-height: 1.25;
+    }
+
+    /* Footer */
+    .footer {
+      text-align: center;
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 22px;
+      font-weight: 500;
+      color: var(--umber);
+      letter-spacing: -0.005em;
+      line-height: 1.3;
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="canvas">
+    <!-- Top-Left Header -->
+    <header class="header">
+      <h1 class="title">Local-First RAG Architecture</h1>
+      <p class="subtitle">Hybrid search &amp; MCP over 4,532+ saved posts</p>
+    </header>
+
+    <!-- Outer Dashed Container -->
+    <section class="outer-shell" aria-label="Local Execution Stack">
+      <div class="shell-badge">
+        <span class="shell-badge-dot" aria-hidden="true"></span>
+        <span>100% LOCAL · ZERO CLOUD INFRA</span>
+      </div>
+
+      <div class="stack-stage">
+        <!-- SVG Vertical Connectors, Arrowheads & Vector Particle -->
+        <svg class="flow-svg" viewBox="0 0 920 774" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <!-- Connector 01 -> 02 (y: 114 .. 165) -->
+          <path id="conn-line-0" d="M 460 114 L 460 157" stroke="#C56A3C" stroke-width="2.5" stroke-dasharray="6 5" stroke-opacity="0.72" />
+          <path id="conn-arrow-0" d="M 460 163 L 452.5 148 L 460 151.5 L 467.5 148 Z" fill="#C56A3C" fill-opacity="0.85" />
+
+          <!-- Connector 02 -> 03 (y: 279 .. 330) -->
+          <path id="conn-line-1" d="M 460 279 L 460 322" stroke="#C56A3C" stroke-width="2.5" stroke-dasharray="6 5" stroke-opacity="0.72" />
+          <path id="conn-arrow-1" d="M 460 328 L 452.5 313 L 460 316.5 L 467.5 313 Z" fill="#C56A3C" fill-opacity="0.85" />
+
+          <!-- Connector 03 -> 04 (y: 444 .. 495) -->
+          <path id="conn-line-2" d="M 460 444 L 460 487" stroke="#C56A3C" stroke-width="2.5" stroke-dasharray="6 5" stroke-opacity="0.72" />
+          <path id="conn-arrow-2" d="M 460 493 L 452.5 478 L 460 481.5 L 467.5 478 Z" fill="#C56A3C" fill-opacity="0.85" />
+
+          <!-- Connector 04 -> 05 (y: 609 .. 660) -->
+          <path id="conn-line-3" d="M 460 609 L 460 652" stroke="#C56A3C" stroke-width="2.5" stroke-dasharray="6 5" stroke-opacity="0.72" />
+          <path id="conn-arrow-3" d="M 460 658 L 452.5 643 L 460 646.5 L 467.5 643 Z" fill="#C56A3C" fill-opacity="0.85" />
+
+          <!-- Crisp Vector Particle (6px solid clay core + 14px terracotta ring, zero blur/glow) -->
+          <g id="particle-group" opacity="0">
+            <circle id="particle-ring" cx="460" cy="0" r="14" fill="#C56A3C" opacity="0.22" />
+            <circle id="particle-core" cx="460" cy="0" r="6" fill="#A65329" opacity="1" />
+          </g>
+        </svg>
+
+        <!-- 01 CAPTURE -->
+        <article class="layer-card" id="layer-0" style="top: 0px;">
+          <div class="layer-left">
+            <div class="icon-badge" id="badge-0" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="3" />
+                <line x1="3" y1="9" x2="21" y2="9" />
+                <path d="M12 12v5" />
+                <polyline points="9.5 14.5 12 17 14.5 14.5" />
+              </svg>
+            </div>
+            <div class="layer-copy">
+              <div class="stage-label">
+                <span class="stage-num">01</span>
+                <span>CAPTURE</span>
+              </div>
+              <h2 class="layer-title">Chrome Extension (MV3)</h2>
+            </div>
+          </div>
+          <span class="spec-pill">Incremental JSON</span>
+        </article>
+
+        <!-- 02 STORE -->
+        <article class="layer-card" id="layer-1" style="top: 165px;">
+          <div class="layer-left">
+            <div class="icon-badge" id="badge-1" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <ellipse cx="12" cy="5.5" rx="8" ry="3" />
+                <path d="M4 5.5v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V5.5" />
+                <path d="M4 12v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V12" />
+              </svg>
+            </div>
+            <div class="layer-copy">
+              <div class="stage-label">
+                <span class="stage-num">02</span>
+                <span>STORE</span>
+              </div>
+              <h2 class="layer-title">Parquet Snapshots</h2>
+            </div>
+          </div>
+          <span class="spec-pill">4,532+ posts · 2.7 MiB</span>
+        </article>
+
+        <!-- 03 RETRIEVE -->
+        <article class="layer-card" id="layer-2" style="top: 330px;">
+          <div class="layer-left">
+            <div class="icon-badge" id="badge-2" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7" />
+                <line x1="20" y1="20" x2="16.2" y2="16.2" />
+                <path d="M8.5 11h5" />
+                <path d="M11 8.5v5" />
+              </svg>
+            </div>
+            <div class="layer-copy">
+              <div class="stage-label">
+                <span class="stage-num">03</span>
+                <span>RETRIEVE</span>
+              </div>
+              <h2 class="layer-title">DuckDB + Qdrant Local</h2>
+            </div>
+          </div>
+          <span class="spec-pill">SQL + FastEmbed RRF</span>
+        </article>
+
+        <!-- 04 EXPOSE -->
+        <article class="layer-card" id="layer-3" style="top: 495px;">
+          <div class="layer-left">
+            <div class="icon-badge" id="badge-3" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22v-5" />
+                <path d="M9 8V3" />
+                <path d="M15 8V3" />
+                <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+              </svg>
+            </div>
+            <div class="layer-copy">
+              <div class="stage-label">
+                <span class="stage-num">04</span>
+                <span>EXPOSE</span>
+              </div>
+              <h2 class="layer-title">MCP Server</h2>
+            </div>
+          </div>
+          <span class="spec-pill">Local stdio · facets</span>
+        </article>
+
+        <!-- 05 SYNTHESIZE -->
+        <article class="layer-card" id="layer-4" style="top: 660px;">
+          <div class="layer-left">
+            <div class="icon-badge" id="badge-4" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="3" />
+                <polyline points="7.5 15 11 11.5 7.5 8" />
+                <line x1="13" y1="15" x2="17" y2="15" />
+              </svg>
+            </div>
+            <div class="layer-copy">
+              <div class="stage-label">
+                <span class="stage-num">05</span>
+                <span>SYNTHESIZE</span>
+              </div>
+              <h2 class="layer-title">Agent Clients</h2>
+            </div>
+          </div>
+          <span class="spec-pill">Claude Code &amp; agy</span>
+        </article>
+      </div>
+    </section>
+
+    <!-- Bottom 3-Column Metric Strip -->
+    <section class="metric-strip" aria-label="Architecture Metrics">
+      <div class="metric-card">
+        <div class="metric-top">
+          <span class="metric-dot" aria-hidden="true"></span>
+          <span class="metric-value">$0 / mo</span>
+        </div>
+        <span class="metric-sub">Zero cloud infra</span>
+      </div>
+      <div class="metric-card">
+        <div class="metric-top">
+          <span class="metric-dot" aria-hidden="true"></span>
+          <span class="metric-value">&lt; 50 ms</span>
+        </div>
+        <span class="metric-sub">Local hybrid query</span>
+      </div>
+      <div class="metric-card">
+        <div class="metric-top">
+          <span class="metric-dot" aria-hidden="true"></span>
+          <span class="metric-value">Native MCP</span>
+        </div>
+        <span class="metric-sub">Live agent context</span>
+      </div>
+    </section>
+
+    <!-- Footer Tagline -->
+    <footer class="footer">
+      Four years of bookmarks, queryable from your terminal.
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const LAYERS = [
+        { peak: 0.115 },
+        { peak: 0.341 },
+        { peak: 0.567 },
+        { peak: 0.793 },
+        { peak: 0.019 },
+      ];
+
+      // Spans from 14px inside upper card to 14px inside lower card so r=14 ring enters/exits cleanly behind opaque cards
+      const CONNECTORS = [
+        { startT: 0.163, endT: 0.293, yStart: 100, yEnd: 179 },
+        { startT: 0.389, endT: 0.519, yStart: 265, yEnd: 344 },
+        { startT: 0.615, endT: 0.745, yStart: 430, yEnd: 509 },
+        { startT: 0.841, endT: 0.971, yStart: 595, yEnd: 674 },
+      ];
+
+      const cards = LAYERS.map((_, i) => document.getElementById('layer-' + i));
+      const badges = LAYERS.map((_, i) => document.getElementById('badge-' + i));
+      const connLines = CONNECTORS.map((_, i) => document.getElementById('conn-line-' + i));
+      const connArrows = CONNECTORS.map((_, i) => document.getElementById('conn-arrow-' + i));
+
+      const particleGroup = document.getElementById('particle-group');
+      const particleRing = document.getElementById('particle-ring');
+      const particleCore = document.getElementById('particle-core');
+
+      // Flat editorial interpolation (zero box-shadow, zero gradients)
+      const REST_BORDER = [221, 208, 188];   // #DDD0BC
+      const ACTIVE_BORDER = [197, 106, 60];  // #C56A3C
+      const REST_BG = [250, 245, 236];       // #FAF5EC
+      const ACTIVE_BG = [245, 233, 217];     // #F5E9D9
+      const REST_BADGE_BG = [243, 228, 211]; // #F3E4D3
+      const ACTIVE_BADGE_BG = [236, 206, 178];
+
+      function lerpRgb(a, b, u) {
+        return 'rgb(' +
+          Math.round(a[0] + (b[0] - a[0]) * u) + ', ' +
+          Math.round(a[1] + (b[1] - a[1]) * u) + ', ' +
+          Math.round(a[2] + (b[2] - a[2]) * u) + ')';
+      }
+
+      function wrappedDist(t, center) {
+        let d = Math.abs(t - center);
+        if (d > 0.5) d = 1 - d;
+        return d;
+      }
+
+      window.setProgress = function (rawT) {
+        const t = ((rawT % 1) + 1) % 1;
+
+        const HALF_WIDTH = 0.135;
+        for (let i = 0; i < LAYERS.length; i++) {
+          const d = wrappedDist(t, LAYERS[i].peak);
+          const norm = Math.min(1, d / HALF_WIDTH);
+          const intensity = 0.5 * (1 + Math.cos(Math.PI * norm));
+
+          cards[i].style.borderColor = lerpRgb(REST_BORDER, ACTIVE_BORDER, intensity);
+          cards[i].style.backgroundColor = lerpRgb(REST_BG, ACTIVE_BG, intensity);
+          badges[i].style.backgroundColor = lerpRgb(REST_BADGE_BG, ACTIVE_BADGE_BG, intensity);
+          badges[i].style.borderColor = lerpRgb([223, 195, 170], ACTIVE_BORDER, intensity);
+        }
+
+        let activeConn = null;
+        let activeU = 0;
+        for (let c = 0; c < CONNECTORS.length; c++) {
+          const conn = CONNECTORS[c];
+          if (t >= conn.startT && t <= conn.endT) {
+            activeConn = conn;
+            activeU = (t - conn.startT) / (conn.endT - conn.startT);
+            connLines[c].setAttribute('stroke-opacity', '1');
+            connArrows[c].setAttribute('fill-opacity', '1');
+          } else {
+            connLines[c].setAttribute('stroke-opacity', '0.68');
+            connArrows[c].setAttribute('fill-opacity', '0.82');
+          }
+        }
+
+        if (activeConn) {
+          const y = activeConn.yStart + (activeConn.yEnd - activeConn.yStart) * activeU;
+          particleRing.setAttribute('cy', y.toFixed(2));
+          particleCore.setAttribute('cy', y.toFixed(2));
+          particleGroup.setAttribute('opacity', '1');
+        } else {
+          particleGroup.setAttribute('opacity', '0');
+        }
+      };
+
+      // Deterministic initial state (t = 0.45 matches static PNG export)
+      window.setProgress(0.45);
+    })();
+  </script>
+</body>
+</html>
