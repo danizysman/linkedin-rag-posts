@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=1080, initial-scale=1.0" />
-  <title>Local-First RAG Architecture</title>
+  <title>Local-First Hybrid RAG Architecture</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -299,15 +299,15 @@
   <main class="canvas">
     <!-- Top-Left Header -->
     <header class="header">
-      <h1 class="title">Local-First RAG Architecture</h1>
-      <p class="subtitle">Hybrid search &amp; MCP over 4,532+ saved posts</p>
+      <h1 class="title">Local-First Hybrid RAG Architecture</h1>
+      <p class="subtitle">Search, curate &amp; query 4,532+ saved posts via MCP</p>
     </header>
 
     <!-- Outer Dashed Container -->
     <section class="outer-shell" aria-label="Local Execution Stack">
       <div class="shell-badge">
         <span class="shell-badge-dot" aria-hidden="true"></span>
-        <span>100% LOCAL · ZERO CLOUD INFRA</span>
+        <span>EMBEDDED SQL · ZERO DB SPRAWL</span>
       </div>
 
       <div class="stack-stage">
@@ -376,7 +376,7 @@
               <h2 class="layer-title">Parquet Snapshots</h2>
             </div>
           </div>
-          <span class="spec-pill">4,532+ posts · 2.7 MiB</span>
+          <span class="spec-pill">GCS · 4,532+ posts · 2.7 MiB</span>
         </article>
 
         <!-- 03 RETRIEVE -->
@@ -395,10 +395,10 @@
                 <span class="stage-num">03</span>
                 <span>RETRIEVE</span>
               </div>
-              <h2 class="layer-title">DuckDB + Qdrant Local</h2>
+              <h2 class="layer-title">DuckDB + Qdrant</h2>
             </div>
           </div>
-          <span class="spec-pill">SQL + FastEmbed RRF</span>
+          <span class="spec-pill">Embedded SQL + Hybrid RRF</span>
         </article>
 
         <!-- 04 EXPOSE -->
@@ -420,7 +420,7 @@
               <h2 class="layer-title">MCP Server</h2>
             </div>
           </div>
-          <span class="spec-pill">Local stdio · facets</span>
+          <span class="spec-pill">Local stdio + Streamable HTTP</span>
         </article>
 
         <!-- 05 SYNTHESIZE -->
@@ -451,29 +451,29 @@
       <div class="metric-card">
         <div class="metric-top">
           <span class="metric-dot" aria-hidden="true"></span>
-          <span class="metric-value">$0 / mo</span>
+          <span class="metric-value">No SQL DB</span>
         </div>
-        <span class="metric-sub">Zero cloud infra</span>
+        <span class="metric-sub">In-process DuckDB</span>
       </div>
       <div class="metric-card">
         <div class="metric-top">
           <span class="metric-dot" aria-hidden="true"></span>
           <span class="metric-value">&lt; 50 ms</span>
         </div>
-        <span class="metric-sub">Local hybrid query</span>
+        <span class="metric-sub">Hybrid + SQL query</span>
       </div>
       <div class="metric-card">
         <div class="metric-top">
           <span class="metric-dot" aria-hidden="true"></span>
-          <span class="metric-value">Native MCP</span>
+          <span class="metric-value">Dual MCP</span>
         </div>
-        <span class="metric-sub">Live agent context</span>
+        <span class="metric-sub">6 native agent tools</span>
       </div>
     </section>
 
     <!-- Footer Tagline -->
     <footer class="footer">
-      Four years of bookmarks, queryable from your terminal.
+      Four years of bookmarks in 2.7 MiB, queryable straight from your terminal.
     </footer>
   </main>
 
